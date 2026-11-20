@@ -4594,26 +4594,11 @@ proc partialRender(runtime: JsAppRuntime, owner: AppRoot, configJson: JsonNode, 
     withAppEnv(ctx, JsAppEvalEnv(runtime: runtime, owner: owner, configJson: configJson, context: context)):
       probe(phGet):
         pairs = callGlobalFunction(ctx, "__frameosPartial", [])
-    defer: JS_FreeValue(ctx, pairs)
-    if JS_IsException(pairs) != 0 or JS_IsArray(ctx, pairs) == 0:
-      return nil
     probe(phWalk):
       let entry = runtime.appEntry()
-      defer: JS_FreeValue(ctx, entry)
-      let lengthValue = JS_GetPropertyStr(ctx, pairs, "length")
-      var length: int32
-      discard JS_ToInt32(ctx, addr length, lengthValue)
-      JS_FreeValue(ctx, lengthValue)
-      var k = 0'i32
-      while k + 1 < length and not root.isNil:
-        let idValue = JS_GetPropertyUint32(ctx, pairs, k.uint32)
-        let element = JS_GetPropertyUint32(ctx, pairs, (k + 1).uint32)
-        var oldId: int32
-        discard JS_ToInt32(ctx, addr oldId, idValue)
-        root = jsxSplice(ctx, root, oldId.int, element, addr runtime.images, entry, addr runtime.jsxMemo)
-        JS_FreeValue(ctx, idValue)
-        JS_FreeValue(ctx, element)
-        k += 2
+      root = jsxSplicePairs(ctx, root, pairs, addr runtime.images, entry, addr runtime.jsxMemo)
+      JS_FreeValue(ctx, entry)
+    JS_FreeValue(ctx, pairs)
   if root.isNil:
     return nil
   runtime.lastJsx = root

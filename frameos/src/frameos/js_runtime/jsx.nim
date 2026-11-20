@@ -361,17 +361,36 @@ proc jsxSplice*(ctx: ptr JSContext, root: SvgNode, oldId: int, element: JSValueC
     return nil
   # The old element's entry goes (the new one has its own), and so do those
   # of the memo()'d elements around it: what they hold is the old element.
-  var i = 0
-  while i < memo.kept.len:
-    let k = memo.kept[i].path
-    var around = memo.kept[i].id == oldId or k.len < old.path.len
+  var kept = 0
+  for i in 0 ..< memo.kept.len:
+    var around = memo.kept[i].id == oldId or memo.kept[i].path.len < old.path.len
     if around and memo.kept[i].id != oldId:
-      for j in 0 ..< k.len:
-        if k[j] != old.path[j]:
+      for j in 0 ..< memo.kept[i].path.len:
+        if memo.kept[i].path[j] != old.path[j]:
           around = false
           break
-    if around: memo.kept.delete(i)
-    else: inc i
+    if not around:
+      if kept != i: memo.kept[kept] = move memo.kept[i]
+      inc kept
+  memo.kept.setLen(kept)
   splicedAt(root, old.path, 0, nodes[0])
+
+proc jsxSplicePairs*(ctx: ptr JSContext, root: SvgNode, pairs: JSValueConst,
+    images: ptr Table[int, Image], holder: JSValueConst, memo: ptr JsxMemo): SvgNode =
+  ## What the prelude's __frameosPartial returned, [old number, element, ...],
+  ## spliced into `root` one by one (jsxSplice); nil when it is no list or
+  ## one of them cannot be.
+  if JS_IsArray(ctx, pairs) == 0:
+    return nil
+  result = root
+  let length = ctx.int32Of(ctx.prop(pairs, "length"))
+  var k = 0
+  while k + 1 < length and not result.isNil:
+    let element = JS_GetPropertyUint32(ctx, pairs, (k + 1).uint32)
+    let id = JS_GetPropertyUint32(ctx, pairs, k.uint32)
+    result = jsxSplice(ctx, result, ctx.int32Of(id), element, images, holder, memo)
+    JS_FreeValue(ctx, id)
+    JS_FreeValue(ctx, element)
+    k += 2
 
 {.pop.}

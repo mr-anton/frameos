@@ -113,10 +113,8 @@ typedef struct {
 
 /* The memo()'d calls running now, innermost last: a signal read finds its
    call here. A partial render's call has its record and no slot. */
-typedef struct { FosMemo *m; int32_t slot; JSValue rec; } FosMemoFrame;
-#define FOS_MEMO_FRAMES 32
-static FosMemoFrame frameos_frames[FOS_MEMO_FRAMES];
-static int frameos_depth = 0;
+typedef struct FosMemoFrame { FosMemo *m; int32_t slot; JSValue rec; struct FosMemoFrame *up; } FosMemoFrame;
+static FosMemoFrame *frameos_top = NULL; /* on the C stack of the calls running */
 /* Records marked dirty since start: a handler that set a signal says so. */
 uint32_t frameos_dirty_marks = 0;
 /* Records made since start: until one is, the walker keeps no paths. */
@@ -255,10 +253,10 @@ static int frameos_memo_push(JSContext *ctx, FosMemo *m, JSValue key, JSValue pr
 /* component with props, the call on the frames for a signal read to find. */
 static JSValue frameos_memo_run(JSContext *ctx, JSValueConst component, JSValueConst props,
                                 FosMemo *m, int32_t slot, JSValueConst rec) {
-  if (frameos_depth >= FOS_MEMO_FRAMES) return JS_ThrowRangeError(ctx, "memo: too deep");
-  frameos_frames[frameos_depth++] = (FosMemoFrame){ m, slot, rec };
+  FosMemoFrame frame = { m, slot, rec, frameos_top };
+  frameos_top = &frame;
   JSValue result = JS_Call(ctx, component, JS_UNDEFINED, 1, &props);
-  frameos_depth--;
+  frameos_top = frame.up;
   if (!JS_IsException(result) && JS_IsObject(result) && !JS_IsArray(ctx, result))
     JS_SetPropertyStr(ctx, result, "__frameosNode", JS_NewInt32(ctx, 0));
   return result;
@@ -336,9 +334,8 @@ static JSValue frameos_memo_call(JSContext *ctx, JSValueConst this_val, int argc
   return result;
 }
 
-/* The record of frame i, made if it has none, with its parents'. */
-static JSValue frameos_frame_rec(JSContext *ctx, int i) {
-  FosMemoFrame *f = &frameos_frames[i];
+/* The record of a running call, made if it has none, with its parents'. */
+static JSValue frameos_frame_rec(JSContext *ctx, FosMemoFrame *f) {
   if (!JS_IsUndefined(f->rec)) return f->rec;
   FosMemoSlot *s = &f->m->used[f->slot];
   if (JS_IsUndefined(s->rec)) {
@@ -358,8 +355,8 @@ static JSValue frameos_frame_rec(JSContext *ctx, int i) {
     r->parent = JS_UNDEFINED;
     JS_SetOpaque(rec, r);
     frameos_records_made++;
-    if (i > 0) {
-      JSValue parent = frameos_frame_rec(ctx, i - 1);
+    if (f->up) {
+      JSValue parent = frameos_frame_rec(ctx, f->up);
       if (!JS_IsException(parent)) r->parent = JS_DupValue(ctx, parent);
     }
     s = &f->m->used[f->slot]; /* a parent's record may have grown its own array, never this one */
@@ -384,8 +381,8 @@ static JSValue frameos_signal_op(JSContext *ctx, JSValueConst this_val, int argc
   FosMemoRec *r = argc > 1 ? frameos_rec(argv[1]) : NULL;
   switch (op) {
   case 0:
-    if (frameos_depth == 0) return JS_NULL;
-    return JS_DupValue(ctx, frameos_frame_rec(ctx, frameos_depth - 1));
+    if (!frameos_top) return JS_NULL;
+    return JS_DupValue(ctx, frameos_frame_rec(ctx, frameos_top));
   case 1: {
     if (!r || argc < 3) return JS_UNDEFINED;
     if (JS_IsUndefined(r->deps)) {
