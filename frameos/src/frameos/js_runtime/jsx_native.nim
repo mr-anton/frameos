@@ -111,8 +111,11 @@ typedef struct {
   int32_t lastN, usedN, lastCap, usedCap;
 } FosMemo;
 
-/* The record a memo()'d component is running for, while it runs (not owned). */
-static JSValue frameos_tracking = JS_NULL;
+/* The record a memo()'d component is running for, while it runs (not owned;
+   frameos_tracking_on says whether there is one: JS_NULL is no constant
+   initializer where JSValue is a struct). */
+static JSValue frameos_tracking;
+static int frameos_tracking_on = 0;
 /* Records marked dirty since start: a handler that set a signal says so. */
 uint32_t frameos_dirty_marks = 0;
 
@@ -234,9 +237,12 @@ static JSValue frameos_rec_run(JSContext *ctx, JSValueConst recValue) {
   FosMemoRec *r = frameos_rec(recValue);
   frameos_rec_unsubscribe(ctx, recValue);
   JSValue outer = frameos_tracking;
+  int outerOn = frameos_tracking_on;
   frameos_tracking = recValue;
+  frameos_tracking_on = 1;
   JSValue result = JS_Call(ctx, r->component, JS_UNDEFINED, 1, (JSValueConst *)&r->props);
   frameos_tracking = outer;
+  frameos_tracking_on = outerOn;
   if (JS_IsException(result)) return result;
   if (JS_IsObject(result) && !JS_IsArray(ctx, result))
     JS_SetPropertyStr(ctx, result, "__frameosNode", JS_NewInt32(ctx, 0));
@@ -332,7 +338,7 @@ static JSValue frameos_memo_call(JSContext *ctx, JSValueConst this_val, int argc
   JS_FreeValue(ctx, r->props);
   r->props = JS_DupValue(ctx, props);
   JS_FreeValue(ctx, r->parent);
-  r->parent = JS_IsNull(frameos_tracking) ? JS_UNDEFINED : JS_DupValue(ctx, frameos_tracking);
+  r->parent = frameos_tracking_on ? JS_DupValue(ctx, frameos_tracking) : JS_UNDEFINED;
   r->seen = m->render;
   JSValue result = frameos_rec_run(ctx, rec);
   if (JS_IsException(result)) {
@@ -357,7 +363,7 @@ static JSValue frameos_next_render(JSContext *ctx, JSValueConst this_val, int ar
    now (null outside one), a signal it read, and a signal set under it. */
 static JSValue frameos_tracking_now(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
   (void)this_val; (void)argc; (void)argv;
-  return JS_IsNull(frameos_tracking) ? JS_NULL : JS_DupValue(ctx, frameos_tracking);
+  return frameos_tracking_on ? JS_DupValue(ctx, frameos_tracking) : JS_NULL;
 }
 
 static JSValue frameos_depend(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
