@@ -11,6 +11,7 @@ import std/tables
 import pixie
 import pixie/fileformats/svg
 import frameos/js_runtime/burrito
+from frameos/js_runtime/jsx_native import signalRecords
 import frameos/events_gen
 import frameos/ui/theme
 
@@ -55,6 +56,7 @@ type
     keptCursor: int  # where in memo.kept the next memo()'d element is looked for
     curPath: seq[int32] # the path of the node whose children are being read
     topIndex: int32     # the top node's index in its parent (-1: it is the root)
+    track: bool         # paths kept: an app with a signal() record (signalRecords), else nobody splices
 
 proc attrName(name: string): string =
   if name == "className":
@@ -158,8 +160,9 @@ proc addNodes(r: var JsxReader, v: JSValueConst, into: var seq[SvgNode], depth: 
       r.handlerCount += kept.handlers
       r.nodes += kept.nodes
       kept.used = true
-      kept.path = r.curPath
-      if myIndex >= 0: kept.path.add myIndex
+      if r.track:
+        kept.path = r.curPath
+        if myIndex >= 0: kept.path.add myIndex
       into.add kept.node
       return
   let
@@ -222,9 +225,10 @@ proc addNodes(r: var JsxReader, v: JSValueConst, into: var seq[SvgNode], depth: 
       let name = $raw
       JS_FreeCString(ctx, raw)
       if name == "children":
-        if myIndex >= 0: r.curPath.add myIndex
+        let tracked = r.track and myIndex >= 0
+        if tracked: r.curPath.add myIndex
         r.addNodes(value, node.children, depth + 1)
-        if myIndex >= 0: r.curPath.setLen(r.curPath.len - 1)
+        if tracked: r.curPath.setLen(r.curPath.len - 1)
       elif name in ["src", "href"] and jsIsObject(value):
         node.image = r.imageOf(value)
       elif name == "src" and node.tag == "img" and jsIsString(value):
@@ -267,10 +271,11 @@ proc addNodes(r: var JsxReader, v: JSValueConst, into: var seq[SvgNode], depth: 
       inc r.memo.nextId
       memoId = r.memo.nextId
       discard JS_SetPropertyStr(ctx, v, "__frameosNode", JS_NewInt32(ctx, memoId.int32))
-    var path = r.curPath
-    if myIndex >= 0: path.add myIndex
     r.memo.kept.add JsxKept(id: memoId, node: node, firstHandler: firstHandler,
-      handlers: r.handlerCount - firstHandler, nodes: r.nodes - firstNode, used: true, path: path)
+      handlers: r.handlerCount - firstHandler, nodes: r.nodes - firstNode, used: true)
+    if r.track:
+      r.memo.kept[^1].path = r.curPath
+      if myIndex >= 0: r.memo.kept[^1].path.add myIndex
 
 proc jsxNode*(ctx: ptr JSContext, v: JSValueConst, images: ptr Table[int, Image],
     holder: JSValueConst, memo: ptr JsxMemo = nil, drawing = false): SvgNode =
@@ -283,6 +288,7 @@ proc jsxNode*(ctx: ptr JSContext, v: JSValueConst, images: ptr Table[int, Image]
   ## nothing and must not replace the UI's.
   var
     reader = JsxReader(ctx: ctx, images: images, handlers: JS_NewArray(ctx), memo: memo, topIndex: -1,
+      track: signalRecords() > 0,
       previous: if jsIsObject(holder): ctx.prop(holder, "handlers") else: jsUndefined(ctx))
     nodes: seq[SvgNode]
   if not memo.isNil:
@@ -342,7 +348,7 @@ proc jsxSplice*(ctx: ptr JSContext, root: SvgNode, oldId: int, element: JSValueC
     JS_FreeValue(ctx, handlers)
     return nil
   var reader = JsxReader(ctx: ctx, images: images, handlers: handlers, memo: memo,
-    previous: JS_DupValue(ctx, handlers), handlerCount: old.firstHandler,
+    previous: JS_DupValue(ctx, handlers), handlerCount: old.firstHandler, track: true,
     topIndex: (if old.path.len > 0: old.path[^1] else: -1'i32))
   if old.path.len > 0:
     reader.curPath = old.path[0 ..< old.path.len - 1]

@@ -119,6 +119,8 @@ static FosMemoFrame frameos_frames[FOS_MEMO_FRAMES];
 static int frameos_depth = 0;
 /* Records marked dirty since start: a handler that set a signal says so. */
 uint32_t frameos_dirty_marks = 0;
+/* Records made since start: until one is, the walker keeps no paths. */
+uint32_t frameos_records_made = 0;
 
 static FosMemoRec *frameos_rec(JSValueConst v) {
   return JS_GetOpaque(v, frameos_memo_rec_class_id);
@@ -355,6 +357,7 @@ static JSValue frameos_frame_rec(JSContext *ctx, int i) {
     r->deps = JS_UNDEFINED;
     r->parent = JS_UNDEFINED;
     JS_SetOpaque(rec, r);
+    frameos_records_made++;
     if (i > 0) {
       JSValue parent = frameos_frame_rec(ctx, i - 1);
       if (!JS_IsException(parent)) r->parent = JS_DupValue(ctx, parent);
@@ -500,3 +503,10 @@ proc signalMarks*(): uint32 =
   ## How many memo()'d calls a signal() set has marked since start: a
   ## handler that moved it set signals (app_runtime.callJsxHandler).
   frameosDirtyMarks
+
+var frameosRecordsMade {.importc: "frameos_records_made", nodecl.}: uint32
+
+proc signalRecords*(): uint32 =
+  ## How many signal() records were made since start: until one is, no app
+  ## can ask for a partial render, and the walker keeps no paths for one.
+  frameosRecordsMade
