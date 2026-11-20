@@ -126,7 +126,7 @@ whole, as before.
 
 ## Signals (experimental)
 
-*2026.11.13+, not in the scene guide or `appTypeDeclarations.ts` yet: making
+*2026.11.14+, not in the scene guide or `appTypeDeclarations.ts` yet: making
 it public is those two plus the AI evals, as for `docs/async-js.md`.*
 
 A tap normally runs `get()` again: the whole tree is made and read, and
@@ -153,10 +153,12 @@ export const get = () => <div className="grid grid-cols-2">{devices.map((_, i) =
   (`jsx.nim` `jsxSplice`: the nodes from the root down to each copied,
   everything else the same objects). `get()` does not run, and nothing
   that did not change is walked; the layout, the damage and the raster
-  are as for any render. Each call's record is the C `memo()`'s
-  (`js_runtime/jsx_native.nim`): a set marks it dirty, the next call or the
-  partial render runs it, and the `memo()`'d components around it run at the
-  next whole render (what they made holds the old element).
+  are as for any render. A `memo()`'d call that reads a signal gets a
+  record (the C `memo()`'s, `js_runtime/jsx_native.nim`), made at the first
+  read, so an app with no signals makes none and pays nothing: a set marks
+  it dirty, the next call or the partial render runs it, and the
+  `memo()`'d components around it run at the next whole render (what they
+  made holds the old element).
 - **Anything else is a whole `get()`**, as before: a handler that set no
   signal, a different config, the scene's own interval, a render from
   outside. So the rule an app keeps: a handler that sets a signal changes
@@ -168,7 +170,9 @@ export const get = () => <div className="grid grid-cols-2">{devices.map((_, i) =
 
 On the SenseCAP Indicator a tap in a grid of a hundred `memo()`'d cells is
 a 28 ms `get()` and an 87 ms render; with a signal per cell the partial
-render's JavaScript is 3 ms (`docs/perf-todo.md`).
+render's JavaScript is 3 to 12 ms (`docs/perf-todo.md`; how much depends
+on where the image's code landed in the 16 KB instruction cache,
+`docs/esp32-memory.md`).
 
 ## What it costs
 
@@ -566,7 +570,7 @@ export const get = () => (
   2026.10.22+): `onClick={(e) => ...}`. `e.target` (a copy of the event,
   as React's) is there for a field's edit and a box's scroll only
   (`e.target.value`, `e.target.scrollTop`): a pointer's handler has none
-  since 2026.11.13. The innermost element
+  since 2026.11.14. The innermost element
   with a handler for the event takes it, so a tap on a label inside a card
   runs the card's `onClick`.
 - **A press is captured**, as a browser captures a touch: the innermost
