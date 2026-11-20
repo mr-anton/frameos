@@ -173,14 +173,14 @@ globalThis.signal = (v) => {
   const subs = new Set();
   return {
     get value() {
-      const t = typeof __frameosTracking === "function" ? __frameosTracking() : null;
-      if (t !== null && !subs.has(t)) { subs.add(t); __frameosDepend(t, subs); }
+      const t = typeof __frameosSignal === "function" ? __frameosSignal(0) : null;
+      if (t !== null && !subs.has(t)) { subs.add(t); __frameosSignal(1, t, subs); }
       return v;
     },
     set value(n) {
       if (Object.is(n, v)) return;
       v = n;
-      for (const r of subs) if (__frameosMarkDirty(r)) globalThis.__frameosDirty.push(r);
+      for (const r of subs) if (__frameosSignal(2, r)) globalThis.__frameosDirty.push(r);
     },
     peek() { return v; },
   };
@@ -190,8 +190,9 @@ globalThis.signal = (v) => {
 globalThis.__frameosPartial = () => {
   const out = [], list = globalThis.__frameosDirty;
   globalThis.__frameosDirty = [];
+  __frameosSignal(4);
   for (const r of list) {
-    const pair = __frameosRerun(r);
+    const pair = __frameosSignal(3, r);
     if (pair === undefined) continue;
     if (pair === null) return null;
     out.push(pair[0], pair[1]);
