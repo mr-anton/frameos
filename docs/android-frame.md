@@ -8,8 +8,8 @@ port of the engine.
 ```
 FrameOS runtime (the release binary, arm64, inside a Debian rootfs)
   └─ drivers/androidFrame.so   (frameos/src/drivers/androidFrame)
-        ├─ reportPanelCanvas(RGB565) → the runtime keeps one 565 canvas and
-        │                              draws every frame straight into it
+        ├─ reportPanelCanvas(RGB565, rotates) → the runtime keeps one 565
+        │                                       canvas and hands it the scene
         ├─ render(image)             → copies it into a slot of frame.bin
         └─ input thread              → dials the app's abstract socket and
                                        sends DriverInputEvents to the host
@@ -19,7 +19,7 @@ android/ (the app)
         │  that is drawn or waiting)
         ├─ touches → "d/m/u x y" lines on the socket
         ├─ is the HOME screen: starts on boot, Home never leaves it
-        └─ on a display size change rewrites frame.json and reloads the runtime
+        └─ on a physical turn saves `rotate` through the runtime's frame API
 ```
 
 ## The transport
@@ -34,9 +34,12 @@ then two RGB565 slots of width * height * 2 bytes
 
 `slotSeq` is `seq << 1 | slot`, published after the pixels and the geometry are
 in memory (a release store), so a reader that sees the new word reads a whole
-picture. The file never shrinks: a shorter file under a live mapping is a
-`SIGBUS` in the app, so a panel can only grow. A rotation swaps width and
-height and needs no new file — a slot still fits.
+picture. `width`/`height` are the scene as the runtime drew it (the panel's
+dims, swapped at 90/270), `rotate` is the turn the app applies while drawing,
+and the panel word is fixed (`1280 << 16 | 800` in the stand). The file never
+shrinks: a shorter file under a live mapping is a `SIGBUS` in the app, so a
+panel can only grow. A rotation swaps width and height and needs no new file —
+a slot still fits.
 
 The app owns the socket — an **abstract** one (`@frameos-input`), so there is no
 file and no SELinux file label the runtime would have to be allowed to connect
@@ -59,41 +62,63 @@ this device.
 - **No evdev**: the app is the input device, and there is no `/dev/input` to
   read. That is why `drivers_for_frame("android.frame")` returns the driver
   alone.
-- **Rotation is the host's**: the driver reports `rotates = false`, so
-  `drivers.render` turns the image for a frame with `rotate` set, and the
-  driver only publishes the result (and the degrees, for the app's own
-  knowledge). A touch then arrives in panel space, which is what the runtime's
+- **Rotation is the panel's**: the driver reports `rotates = true` (from
+  `render`, where the host polls it — a `threadvar` written at init is not what
+  the render thread reads), so `drivers.render` hands it the scene as drawn and
+  the runtime keeps one RGB565 canvas across rotations. The app draws the
+  picture turned by the header's `rotate`; the driver only publishes it. A
+  touch arrives in panel pixels, which is what the runtime's
   `panelToScenePoint` expects.
 - **No framebuffer, no `/dev`**: nothing here opens a device node.
 
 ## The app
 
-`android/` — one Activity, no libraries, ~700 lines, built with the SDK tools
+`android/` — one Activity, no libraries, ~550 lines, built with the SDK tools
 (`android/build.sh`; no Gradle, no signing key in the repository).
 
 - the newest frame is copied into a free bitmap and painted by a plain `View`
   (not a `SurfaceView`: its layer is not caught by `screencap` and it sits
   behind an opaque window on the emulator tested);
-- a frame leaves the queue only once it reached the screen, and a resize
-  repaints the last one (a rotation must not leave a black screen while a
-  static scene publishes nothing);
+- a frame leaves the queue only once it reached the screen;
 - `HOME` + `LAUNCHER`, `singleTask`, `configChanges` for every configuration
   that must not recreate the activity;
 - immersive flags include the `LAYOUT_*` ones so the picture's area never
   shrinks while a system bar shows.
 
-### Panel size = screen size
+### A fixed panel, the turn in the picture
 
-A frame is mounted once. On a display size change the app rewrites `width` /
-`height` in `frame.json` and sends `reload` (with an admin session; the frame's
-login route is rate limited, so the session is reused). The runtime re-reads the
-config and re-renders at the new size — about 10–30 ms, no process restart. The
-picture then matches the view exactly; nothing is scaled or letterboxed.
+The activity is locked to the display's natural orientation
+(`screenOrientation="landscape"`), so the window is always the panel
+(1280×800) and never resizes. The device's physical angle comes from an
+`OrientationEventListener` (the accelerometer; it works while the activity is
+locked), snapped to 0/90/180/270 and debounced by 200 ms. The listener counts
+the device's turn counter-clockwise while frame.json's `rotate` and
+`Canvas.rotate` count clockwise, so the snapped angle is inverted
+(`(360 - angle) % 360`) before it is saved. A turn saves
+`rotate` through the runtime's own frame API (`POST /api/frames/<id>`,
+`{"rotate": 90}`) with the reused admin session: the runtime writes
+`frame.json` atomically as root and reloads itself. The app cannot create a
+file in the boot directory — SELinux refuses `untrusted_app` an `add_name`
+there — and the runtime's writer is the one that already exists.
 
-`reload` is a device command whose origins are `schedule`, `http:admin` and
-`system` today, which is why the app needs an admin session for it. Adding
-`driver` to that list in `docs/events-contract.json` would let the driver ask
-for it over the same socket and remove HTTP from the path entirely.
+The runtime then renders the scene at the turned size (`800×1280` at 90/270)
+into its kept RGB565 canvas; the driver copies it and the app turns it when it
+draws (`canvas.rotate`), which the GPU does for free. The picture exactly fills
+the panel after the turn — no scaling, no letterbox — and the display's own
+rotation animation never runs. A reload costs ~15 ms on the stand (a heavy
+scene can take a few hundred ms to rebuild); the old picture is shown until the
+new one arrives.
+
+Touch is even simpler: the window is the panel, so `MotionEvent.getX/Y` is
+already a panel pixel. The app sends it as is, and the runtime's
+`pointerToScenePoint` turns it into the scene's pixel with the same `rotate`
+(`180` included). No inverse transform in the app or the driver.
+
+The app's `requestedRotate` is written before the save and cleared on failure;
+a failed save (the runtime may still be starting) is retried every 3 s while
+the physical angle stays put. `width`/`height` in `frame.json` stay the
+panel's, so the driver's panel hint is true for the life of the process and the
+runtime never falls back to an RGBA canvas.
 
 ## On a control plane
 
@@ -109,25 +134,29 @@ frames this targets. The runtime runs from an extracted Debian rootfs, with the
 driver built against this tree:
 
 ```sh
-# 1. the driver, cross-built for arm64 (a container with nim 2.2 and
-#    aarch64-linux-gnu-gcc; the tree's own nim.cfg points arm64 at
-#    aarch64-elf-gcc, so name the pair explicitly)
-docker run --rm -v "$PWD:/src:ro" frameos-nim-cross bash -c '
+# 1. the driver, cross-built for arm64 (the runtime-build image has nim 2.2,
+#    aarch64-linux-gnu-gcc and python3 for the codegen; the tree's own nim.cfg
+#    points arm64 at aarch64-elf-gcc, so name the pair explicitly)
+docker run --rm --platform linux/amd64 \
+  -v "$PWD/frameos:/src:ro" -v "$PWD/frame-stand:/stand:ro" \
+  -v "$PWD/frame-stand/out:/out" frameos-runtime-build bash -c '
   export PATH=/opt/nim-2.2.4/bin:$PATH
-  cd /src/frameos
-  python3 tools/generate_driver_sources.py --config /config/frame-android.json
+  cp -a /src /tmp/repo && cd /tmp/repo/frameos
+  python3 tools/generate_driver_sources.py --config /stand/frame-android.json
   nim c --app:lib --noMain --mm:orc -d:release -d:frameosDriverLibrary \
     --cpu:arm64 --os:linux \
     --arm64.linux.gcc.exe:aarch64-linux-gnu-gcc \
     --arm64.linux.gcc.linkerexe:aarch64-linux-gnu-gcc \
-    --path:/src/frameos/src --path:/src/frameos --path:/src/frameos/pixie/src \
-    --out:/tmp/androidFrame.so src/drivers/shared/androidFrame.nim'
-
-# 2. the rootfs: Debian bookworm arm64 + the release tarball for
-#    debian-bookworm-arm64 + libssl.so.1.1 (the release binary is built against
-#    OpenSSL 1.1) + ca-certificates + a resolv.conf
-# 3. on the device: chroot, start, and let the app map the file
+    --path:src --path:. --path:pixie/src \
+    --out:/out/androidFrame.so src/drivers/shared/androidFrame.nim'
 ```
+
+The rest of the stand is the release rootfs: Debian bookworm arm64, the
+`frameos-<version>-debian-bookworm-arm64` tarball, `libssl.so.1.1` (the
+release binary is built against OpenSSL 1.1), `ca-certificates` and a
+`resolv.conf`. On the device: `chroot`, start the runtime with
+`FRAMEOS_ANDROID_DIR=/ao`, then start the app; it maps `frame.bin` and binds
+the socket.
 
 `frame.json` on that stand: `device: "android.frame"`, `width`/`height` equal to
 the screen, `frameHost: "0.0.0.0"` (so a control plane reaches the frame's admin
@@ -147,13 +176,16 @@ change scenes from the screen:
   prototype; a product build uses the app's own storage, where an app and the
   runtime share a uid (proot), and the abstract socket needs no privileges
   either way.
-- `reload` needs a session until the contract change above lands; the app keeps
-  it and re-logs in on a 401.
+- The frame API save (`POST /api/frames/<id>`) needs the admin session until a
+  driver-origin path exists; the app keeps it and re-logs in on a 401. The
+  runtime writes `frame.json` atomically as root: the app is not allowed to
+  create a file in the boot directory under SELinux.
 - The admin password is a constant in the prototype app; a product build
   generates it and shows it to the owner.
-- The emulator's software renderer shows about 50 fps at 1280×800 while the
-  runtime publishes about 100: the transport is not the ceiling (a render's
-  copy costs ~0.1 ms).
+- The emulator's software renderer and Block Drop's 0.03 s interval give about
+  32 fps in the app; the driver's copy is 0.07–0.7 ms. Before the panel hint
+  was reported from `render` (where the host polls it), the runtime fell back
+  to an RGBA canvas and the driver packed every pixel — the app showed 2 fps.
 
 ## Tests
 

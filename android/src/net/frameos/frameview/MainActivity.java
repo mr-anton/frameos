@@ -1,7 +1,6 @@
 package net.frameos.frameview;
 
 import android.app.Activity;
-import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -9,18 +8,22 @@ import android.graphics.Paint;
 import android.graphics.Rect;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
-import android.net.LocalSocketAddress;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.MotionEvent;
+import android.view.OrientationEventListener;
 import android.view.View;
 import android.view.WindowManager;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.MappedByteBuffer;
@@ -29,6 +32,12 @@ import java.nio.channels.FileChannel;
 /**
  * The panel half of the FrameOS Android frame: the picture the driver
  * publishes in shared memory, and touches back over a Unix socket.
+ *
+ * The window is locked to the display's natural orientation and never
+ * resizes. The device's physical angle comes from the accelerometer and is
+ * sent to the runtime as frame.json's `rotate`; the scene is drawn at the
+ * rotated size and the picture is turned by this app's canvas (the GPU), so
+ * the panel stays 1280x800 and a finger is always a panel pixel.
  *
  * Three bitmaps and a rule: a slot is written only when it is neither the one
  * the view draws next nor the one it is drawing now, and a frame counts as
@@ -49,24 +58,27 @@ public class MainActivity extends Activity {
     private final Object lock = new Object();
     private final Bitmap[] slots = new Bitmap[SLOTS];
     private final boolean[] busy = new boolean[SLOTS];
+    private final int[] slotRotate = new int[SLOTS];   // the turn of that picture
     private int newest = -1;           // a published frame the view has not drawn
-    private int lastSlot = -1;         // the last frame that reached the screen
-    private volatile boolean drawnTurned;  // the draw turned the picture (a rotation in flight)
-    private volatile int turnedDeg = 90;   // which way it was turned
+    private volatile int lastSlot = -1; // the last frame that reached the screen
     private boolean running = true;
     private volatile int width = 1280, height = 800;      // the picture (scene canvas)
-    private volatile int panelWidth = 1280, panelHeight = 800, rotate = 0;
-    private volatile float drawnLeft, drawnTop, drawnW, drawnH;
+    private volatile int rotate = 0;                      // the picture's turn
+    private volatile int requestedRotate = -1;            // the last rotate asked for
+    private volatile int deviceRotate = -1;               // the settled physical angle
 
     private Frame view;
     private volatile OutputStream out;
     private LocalServerSocket server;
     private boolean served;
     private boolean drawnOnce;
-    private Runnable adaptRunnable;
-    volatile long drawStartMs;
-    private volatile int requestedW, requestedH;
-    private volatile long restartMs;
+    private volatile long reloadStartedMs;
+    private OrientationEventListener orientation;
+    private Runnable rotateRunnable;
+    private volatile int pendingRotate = -1;
+    private volatile String sessionCookie;
+    private final Object rotateLock = new Object();
+    private volatile int retrySeconds = 3;
     private static final String ADMIN_USER = "admin";
     private static final String ADMIN_PASS = "frameos";
 
@@ -78,6 +90,25 @@ public class MainActivity extends Activity {
         view.setSystemUiVisibility(immersiveFlags());
         ensureInput();
         new Thread(this::readLoop, "frame-read").start();
+        orientation = new OrientationEventListener(this) {
+            @Override public void onOrientationChanged(int degrees) {
+                if (degrees == ORIENTATION_UNKNOWN) return;
+                scheduleRotate(snap(degrees));
+            }
+        };
+        if (!orientation.canDetectOrientation()) {
+            Log.w(TAG, "no orientation sensor: the frame stays at rotate " + requestedRotate);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (orientation != null && orientation.canDetectOrientation()) orientation.enable();
+    }
+
+    @Override protected void onPause() {
+        if (orientation != null) orientation.disable();
+        super.onPause();
     }
 
     // ------------------------------------------------------------- the file
@@ -97,24 +128,31 @@ public class MainActivity extends Activity {
                 int slotSeq = map.getInt(16);
                 if (slotSeq == seen) { sleep(3); continue; }
                 int w = map.getInt(4), h = map.getInt(8);
-                int rot = map.getInt(24), panel = map.getInt(28);
+                int rot = map.getInt(24);
                 if (w > 0 && h > 0 && (w != width || h != height)) {
-                    if (restartMs > 0) {
-                        Log.i(TAG, "picture " + w + "x" + h + " after " + (System.currentTimeMillis() - restartMs) + " ms");
-                        restartMs = 0;
-                    }
+                    // Wait for the view to let go of the old picture before
+                    // replacing the bitmaps: one it is about to draw would
+                    // flash empty. `busy` is cleared under the same lock.
+                    boolean busySlot;
                     synchronized (lock) {
-                        width = w; height = h;
-                        for (int i = 0; i < SLOTS; i++) {
-                            slots[i] = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
+                        busySlot = false;
+                        for (int i = 0; i < SLOTS; i++) if (busy[i]) busySlot = true;
+                        if (!busySlot) {
+                            width = w; height = h;
+                            newest = -1;
+                            lastSlot = -1;
+                            for (int i = 0; i < SLOTS; i++) {
+                                slots[i] = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
+                            }
                         }
+                    }
+                    if (busySlot) { sleep(2); continue; }
+                    if (reloadStartedMs > 0) {
+                        Log.i(TAG, "picture " + w + "x" + h + " after " + (System.currentTimeMillis() - reloadStartedMs) + " ms");
+                        reloadStartedMs = 0;
                     }
                 }
                 rotate = rot;
-                if (panel != 0) {
-                    panelWidth = panel >>> 16;
-                    panelHeight = panel & 0xffff;
-                }
                 int slot = slotSeq & 1;
                 long slotBytes = (long) width * height * 2;
                 ByteBuffer slice = map.duplicate().order(ByteOrder.LITTLE_ENDIAN);
@@ -133,6 +171,7 @@ public class MainActivity extends Activity {
                 synchronized (lock) {
                     newest = target;
                     busy[target] = false;
+                    slotRotate[target] = rot;
                 }
                 seen = slotSeq;
                 view.postInvalidateOnAnimation();
@@ -144,7 +183,8 @@ public class MainActivity extends Activity {
             }
             long now = System.currentTimeMillis();
             if (now - lastReport >= 1000) {
-                Log.i(TAG, "fps=" + frames + " touch=" + (out != null));
+                Log.i(TAG, "fps=" + frames + " touch=" + (out != null)
+                        + " rotate=" + rotate + " device=" + deviceRotate);
                 frames = 0;
                 lastReport = now;
             }
@@ -180,19 +220,19 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------- the view
 
-    /**
-     * The frame to draw: a published one, else the last one that reached the
-     * screen. The second half matters on a resize (a rotation): the view is
-     * re-measured and asks for a redraw while the scene, unchanged, publishes
-     * nothing new.
-     */
-    synchronized int takeFrameSlot() {
-        int slot = newest >= 0 ? newest : lastSlot;
-        if (slot >= 0) busy[slot] = true;
-        return slot;
+    /** The frame to draw: a published one, else the last one that reached the screen. */
+    int takeFrameSlot() {
+        synchronized (lock) {
+            int slot = newest >= 0 ? newest : lastSlot;
+            if (slot >= 0) busy[slot] = true;
+            return slot;
+        }
     }
 
     Bitmap frameBitmap(int slot) { return slots[slot]; }
+
+    /** The turn that belongs to the picture in `slot`, not the newest header. */
+    int frameRotate(int slot) { return slotRotate[slot]; }
 
     void doneWithSlot(int slot) {
         synchronized (lock) {
@@ -216,10 +256,8 @@ public class MainActivity extends Activity {
         @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
             Log.i(TAG, "size " + oldw + "x" + oldh + " -> " + w + "x" + h);
-            host.drawStartMs = System.currentTimeMillis();
-            host.scheduleAdapt(w, h);
-            // A rotation or a display resize: the surface is cleared, and the
-            // scene may have nothing new to publish, so repaint the last frame.
+            // The activity is locked to the panel's natural orientation, so
+            // this is only a system-bar edge; repaint what is there.
             postInvalidateOnAnimation();
         }
 
@@ -231,49 +269,32 @@ public class MainActivity extends Activity {
         @Override protected void onDraw(Canvas canvas) {
             int slot = host.takeFrameSlot();
             if (slot < 0) return;
-            int w = host.width, h = host.height;
             Bitmap frame = host.frameBitmap(slot);
-            canvas.drawColor(Color.BLACK);
-            if (frame != null) {
-                int cw = canvas.getWidth(), ch = canvas.getHeight();
-                if (cw == w && ch == h) {
-                    // 1:1, no filter: the picture and the screen are the same size.
-                    canvas.drawBitmap(frame, 0, 0, paint);
-                    host.drawnLeft = 0; host.drawnTop = 0;
-                    host.drawnW = w; host.drawnH = h;
-                    host.drawnTurned = false;
-                } else if (cw == h && ch == w) {
-                    // A rotation is in flight: the display changed before the
-                    // runtime re-rendered this scene. Draw the picture TURNED —
-                    // pixel exact, no scaling — so the frame never shows a
-                    // letterboxed picture in the old orientation while it waits.
-                    int deg = host.displayRotation() == 270 ? 270 : 90;
-                    host.turnedDeg = deg;
-                    canvas.save();
-                    canvas.rotate(deg, cw / 2f, ch / 2f);
-                    int left = cw / 2 - w / 2, top = ch / 2 - h / 2;
-                    canvas.drawBitmap(frame, null,
-                            new Rect(left, top, left + w, top + h), paint);
-                    canvas.restore();
-                    host.drawnTurned = true;
-                } else {
-                    float scale = Math.min(canvas.getWidth() / (float) w,
-                            canvas.getHeight() / (float) h);
-                    int dw = Math.round(w * scale), dh = Math.round(h * scale);
-                    int left = (canvas.getWidth() - dw) / 2;
-                    int top = (canvas.getHeight() - dh) / 2;
-                    Paint scaled = new Paint();
-                    scaled.setFilterBitmap(true);
-                    canvas.drawBitmap(frame, null, new Rect(left, top, left + dw, top + dh), scaled);
-                    host.drawnTurned = false;
-                }
+            if (frame == null) {
+                host.doneWithSlot(slot);
+                return;
             }
+            int w = frame.getWidth(), h = frame.getHeight();
+            canvas.drawColor(Color.BLACK);
+            int cw = canvas.getWidth(), ch = canvas.getHeight();
+            int deg = host.frameRotate(slot) % 360;
+            // The picture is the scene as it was drawn; the app turns it into
+            // the panel. 90 and 270 swap the drawn dimensions, so after the
+            // turn it covers the window exactly. Scale only if the window is
+            // somehow not the panel (a system bar).
+            int iw = (deg == 90 || deg == 270) ? h : w;
+            int ih = (deg == 90 || deg == 270) ? w : h;
+            float scale = Math.min(1f, Math.min(cw / (float) iw, ch / (float) ih));
+            float dw = w * scale, dh = h * scale;
+            float left = (cw - dw) / 2f, top = (ch - dh) / 2f;
+            canvas.save();
+            canvas.rotate(deg, cw / 2f, ch / 2f);
+            canvas.drawBitmap(frame, null,
+                    new Rect(Math.round(left), Math.round(top),
+                            Math.round(left + dw), Math.round(top + dh)), paint);
+            canvas.restore();
             host.lastSlot = slot;
             host.doneWithSlot(slot);
-            if (host.drawStartMs > 0) {
-                Log.i(TAG, "paint after resize: " + (System.currentTimeMillis() - host.drawStartMs) + " ms");
-                host.drawStartMs = 0;
-            }
             if (!host.drawnOnce) {
                 host.drawnOnce = true;
                 Log.i(TAG, "first frame drawn");
@@ -324,39 +345,17 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * The picture is handed over in PANEL space — the runtime has already
-     * turned the scene for a `rotate` setting — so a finger on the screen is
-     * already a panel point; only the letterbox is undone here. `rotate` and
-     * the panel size in the header are informational (the service window's
-     * rotation is the panel's, not this app's).
+     * The window is the panel: it is locked to the natural orientation and
+     * never resized, so the finger is already a panel pixel. The runtime turns
+     * it into a scene point with the frame's `rotate`.
      */
     void sendTouch(char kind, float x, float y) {
         OutputStream stream = out;
         if (stream == null) { ensureInput(); return; }
-        int w = width, h = height;
-        int cw = view.getWidth(), ch = view.getHeight();
-        float fx, fy;
-        if (drawnTurned) {
-            // The picture is on screen turned by this app while the runtime
-            // re-renders it (see onDraw): the inverse of that turn about the
-            // centre, so the finger becomes a picture pixel again.
-            if (turnedDeg == 270) {
-                fx = w / 2f - (y - ch / 2f);
-                fy = h / 2f + (x - cw / 2f);
-            } else {
-                fx = (y - ch / 2f) + w / 2f;
-                fy = (cw / 2f - x) + h / 2f;
-            }
-        } else {
-            float left = drawnLeft, top = drawnTop, dw = drawnW, dh = drawnH;
-            if (dw <= 0 || dh <= 0) return;
-            fx = (x - left) / dw * w;
-            fy = (y - top) / dh * h;
-        }
-        if (fx < 0 || fy < 0 || fx >= w || fy >= h) return; // outside the picture
-        int px = (int) fx, py = (int) fy;
+        int w = view.getWidth(), h = view.getHeight();
+        if (x < 0 || y < 0 || x >= w || y >= h) return; // outside the picture
         try {
-            stream.write((kind + " " + px + " " + py + "\n").getBytes());
+            stream.write((kind + " " + (int) x + " " + (int) y + "\n").getBytes());
             stream.flush();
         } catch (Exception e) {
             Log.w(TAG, "touch failed: " + e);
@@ -378,102 +377,99 @@ public class MainActivity extends Activity {
     /** The frame is the home screen: Back does nothing, it does not close it. */
     @Override public void onBackPressed() { }
 
-    /** Any system interaction shows the bars; put the frame back to full screen. */
+    // --------------------------------------------------------- the rotation
+
+    private static int snap(int degrees) {
+        // OrientationEventListener measures the device's turn counter-clockwise;
+        // frame.json's `rotate` and Canvas.rotate turn the picture clockwise.
+        int r = Math.round(degrees / 90f) * 90;
+        return (360 - r) % 360;
+    }
+
     /**
-     * A frame is mounted once, so the panel must BE the screen: on a display
-     * size change this rewrites width/height in frame.json and asks the
-     * runtime to start again, rather than fitting the old picture with bars.
+     * A physical angle, once the accelerometer has settled. The window does
+     * not rotate: the runtime re-renders the scene at the turned size and the
+     * canvas turns the picture, so there is no display animation and no
+     * resize.
      */
+    private void scheduleRotate(int deg) {
+        if (deg == pendingRotate) return;
+        pendingRotate = deg;
+        if (rotateRunnable != null) view.removeCallbacks(rotateRunnable);
+        rotateRunnable = () -> applyRotate(deg);
+        view.postDelayed(rotateRunnable, 200);
+    }
+
+    private void applyRotate(int deg) {
+        if (deg == deviceRotate) return;
+        deviceRotate = deg;
+        Log.i(TAG, "device rotated " + deg);
+        requestRotate(deg);
+    }
+
     /**
-     * The view's size IS the panel: it is what the picture is drawn into, so
-     * the two always match and nothing is letterboxed. (The display's own size
-     * is not usable here: during a rotation it still reports the old
-     * orientation, which made the app rewrite the panel to the size it was
-     * leaving.)
+     * Sent as frame.json's `rotate` through the runtime's own frame API: the
+     * runtime writes the config atomically (as root; the app may not create a
+     * file in the boot directory under SELinux) and reloads itself. `width`
+     * and `height` stay the panel's, so the driver's panel hint stays true.
      */
-    void scheduleAdapt(int w, int h) {
-        final int pw = w, ph = h;
-        if (adaptRunnable != null) view.removeCallbacks(adaptRunnable);
-        adaptRunnable = () -> adaptPanelToScreen(pw, ph);
-        // Let the rotation settle: size events arrive more than once. Short on
-        // purpose — this is a person waiting, and a reload costs ~20 ms.
-        view.postDelayed(adaptRunnable, 150);
+    private void requestRotate(int deg) {
+        new Thread(() -> {
+            boolean ok;
+            synchronized (rotateLock) {
+                if (deg != deviceRotate) return; // a newer angle is in flight
+                requestedRotate = deg;
+                ok = saveRotate(deg);
+            }
+            if (ok) {
+                retrySeconds = 3;
+                return;
+            }
+            if (requestedRotate == deg) requestedRotate = -1;
+            if (deg == deviceRotate) {
+                // The runtime may still be starting (the app is the launcher
+                // and comes up first); keep the physical angle as the truth.
+                int delay = retrySeconds;
+                retrySeconds = Math.min(retrySeconds * 2, 60);
+                view.postDelayed(() -> { if (deg == deviceRotate) requestRotate(deg); }, delay * 1000L);
+            }
+        }, "frame-rotate").start();
     }
 
-    private void adaptPanelToScreen(int w, int h) {
-        if (w <= 0 || h <= 0) return;
-        // The picture is what the viewer sees, so its size is the truth: the
-        // driver's panel word is written once at its start and would go stale
-        // after a reload.
-        if (w == width && h == height) return;            // already right
-        if (w == requestedW && h == requestedH) return;   // already asked for it
-        Log.i(TAG, "picture " + width + "x" + height + " -> screen " + w + "x" + h);
-        if (!rewritePanel(w, h)) return;
-        requestedW = w;
-        requestedH = h;
-        reloadRuntime(w, h);
-    }
-
-    private File frameConfig() {
-        // Prototype layout: the runtime's config sits beside the frame dir.
-        File root = new File(DIR).getParentFile();
-        return new File(new File(root, "boot"), "frame.json");
-    }
-
-    private boolean rewritePanel(int w, int h) {
-        File file = frameConfig();
+    private boolean saveRotate(int deg) {
         try {
-            byte[] bytes = new byte[(int) file.length()];
-            try (FileInputStream in = new FileInputStream(file)) {
-                int read = 0;
-                while (read < bytes.length) {
-                    int got = in.read(bytes, read, bytes.length - read);
-                    if (got <= 0) break;
-                    read += got;
-                }
+            String cookie = sessionCookie;
+            if (cookie == null) {
+                cookie = adminLogin();
+                if (cookie == null) return false;
+                sessionCookie = cookie;
             }
-            String text = new String(bytes, "UTF-8")
-                    .replaceAll("\"width\"\\s*:\\s*\\d+", "\"width\": " + w)
-                    .replaceAll("\"height\"\\s*:\\s*\\d+", "\"height\": " + h);
-            try (FileOutputStream out = new FileOutputStream(file)) {
-                out.write(text.getBytes("UTF-8"));
+            String id = frameId(cookie);
+            if (id == null) return false;
+            reloadStartedMs = System.currentTimeMillis();
+            int code = post("http://127.0.0.1:8787/api/frames/"
+                            + URLEncoder.encode(id, "UTF-8").replace("+", "%20"),
+                    "{\"rotate\":" + deg + "}", cookie);
+            if (code == 401) sessionCookie = null;
+            if (code == 200) {
+                Log.i(TAG, "rotate " + deg + ": http 200");
+                return true;
             }
-            Log.i(TAG, "frame.json: panel " + w + "x" + h);
-            return true;
+            reloadStartedMs = 0;
+            Log.w(TAG, "rotate " + deg + " refused: http " + code);
+            return false;
         } catch (Exception e) {
-            Log.w(TAG, "frame.json write failed: " + e);
+            reloadStartedMs = 0;
+            Log.w(TAG, "rotate failed: " + e);
             return false;
         }
     }
 
-    private volatile String sessionCookie;
-
-    /**
-     * A reload, not a restart: the runtime re-reads frame.json and draws the
-     * scene again at the new size, so there is no process to bring back and no
-     * downtime. The admin session is kept across rotations — the frame rate
-     * limits its login route, so a login per rotation ends in 429.
-     */
-    private void reloadRuntime(int w, int h) {
-        new Thread(() -> {
-            try {
-                String cookie = sessionCookie;
-                if (cookie == null) {
-                    cookie = adminLogin();
-                    if (cookie == null) {
-                        Log.w(TAG, "no admin session, panel left as it is");
-                        return;
-                    }
-                    sessionCookie = cookie;
-                }
-                restartMs = System.currentTimeMillis();
-                int code = post("http://127.0.0.1:8787/event/reload", "{}", cookie);
-                if (code == 401) sessionCookie = null;
-                Log.i(TAG, "reload for " + w + "x" + h + ": http " + code);
-            } catch (Exception e) {
-                Log.w(TAG, "reload failed: " + e);
-            }
-        }, "frame-adapt").start();
+    /** The runtime's one frame; its id names the save route. */
+    private String frameId(String cookie) throws Exception {
+        JSONArray frames = new JSONObject(get("http://127.0.0.1:8787/api/frames", cookie))
+                .getJSONArray("frames");
+        return frames.length() == 0 ? null : String.valueOf(frames.getJSONObject(0).get("id"));
     }
 
     /** The frame's own admin login; null when it refused (401, 429). */
@@ -502,6 +498,24 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String get(String url, String cookie) throws Exception {
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+        c.setRequestMethod("GET");
+        c.setConnectTimeout(3000);
+        c.setReadTimeout(5000);
+        if (cookie != null) c.setRequestProperty("Cookie", cookie);
+        int code = c.getResponseCode();
+        if (code == 401) sessionCookie = null;
+        if (code != 200) throw new Exception("http " + code);
+        try (InputStream in = c.getInputStream()) {
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) > 0) body.write(buffer, 0, read);
+            return body.toString("UTF-8");
+        }
+    }
+
     private int post(String url, String body, String cookie) throws Exception {
         java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
         c.setRequestMethod("POST");
@@ -512,12 +526,6 @@ public class MainActivity extends Activity {
         if (cookie != null) c.setRequestProperty("Cookie", cookie);
         c.getOutputStream().write(body.getBytes("UTF-8"));
         return c.getResponseCode();
-    }
-
-    /** The display's rotation in degrees (0, 90, 180, 270). */
-    int displayRotation() {
-        int r = getWindowManager().getDefaultDisplay().getRotation();
-        return r == 1 ? 90 : r == 3 ? 270 : r == 2 ? 180 : 0;
     }
 
     private static int immersiveFlags() {
@@ -537,6 +545,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         running = false;
+        if (orientation != null) orientation.disable();
         try { if (out != null) out.close(); } catch (Exception ignored) { }
         try { if (server != null) server.close(); } catch (Exception ignored) { }
         super.onDestroy();

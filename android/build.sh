@@ -9,6 +9,12 @@ SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
 JAR="$SDK/platforms/android-24/android.jar"
 
+# Beside the sources, not in out/: the build clears out/ and a fresh key every
+# time makes every update INSTALL_FAILED_UPDATE_INCOMPATIBLE.
+KEYSTORE="${ANDROID_KEYSTORE:-$PWD/.debug.keystore}"
+KEYPASS="${ANDROID_KEYSTORE_PASS:-android}"
+ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
+
 rm -rf out && mkdir -p out/classes
 "$BT/aapt2" link -o out/app-unsigned.apk -I "$JAR" --manifest AndroidManifest.xml \
   --min-sdk-version 21 --target-sdk-version 24
@@ -17,9 +23,6 @@ javac --release 8 -classpath "$JAR" -d out/classes src/net/frameos/frameview/Mai
 cd out
 zip -q app-unsigned.apk classes.dex
 
-KEYSTORE="${ANDROID_KEYSTORE:-$PWD/.debug.keystore}"
-KEYPASS="${ANDROID_KEYSTORE_PASS:-android}"
-ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
 if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KEYPASS" -keypass "$KEYPASS" \
     -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=FrameOS" >/dev/null 2>&1

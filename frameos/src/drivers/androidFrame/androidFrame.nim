@@ -8,6 +8,12 @@
 ## reads touches from the app and hands them to the host as `DriverInputEvent`s
 ## (`frameos/channels.sendInputEvent`).
 ##
+## The panel never changes size: the app is locked to the display's natural
+## orientation and turns the picture on its own canvas (`rotates = true`), so
+## the driver is handed the scene as it was drawn and the app draws it turned
+## by the `rotate` in the header. A rotation only swaps width and height, so a
+## slot still fits and the file never grows.
+##
 ## The file:
 ##
 ##     u32 magic 'ARMF', width, height, stride, slotSeq, frames, rotate,
@@ -16,13 +22,13 @@
 ##
 ## `slotSeq` is `seq << 1 | slot`, published once the slot holds a whole frame,
 ## with the geometry that describes it — so a reader that sees the new word
-## reads a whole picture, and a rotation (which only swaps width and height)
-## needs no new file: a slot still fits.
+## reads a whole picture.
 ##
 ## The app owns the socket (an abstract one, so there is no file and no SELinux
 ## file label to allow): this driver dials it and reconnects when the app
 ## restarts. Input is a line protocol, pixels in the panel's own coordinates:
-## `d x y` (down), `m x y` (move), `u x y` (up), `c` (cancel).
+## `d x y` (down), `m x y` (move), `u x y` (up), `c` (cancel). The app's window
+## is the panel (it never resizes), so a finger is already a panel pixel.
 ##
 ## Why a swapped driver (docs/android-frame.md): the release binary loads
 ## `drivers/frameBuffer.so` and looks up generic symbols (`frameos_driver_*`),
@@ -70,14 +76,11 @@ type
   InputArgs = object
     ## Values only, nothing a second runtime could own (frameos/driver_abi).
     name*: array[64, char]
+    width*: int
+    height*: int
 
 var
   inputThread: Thread[InputArgs]
-  # The picture's size as the last render published it: a rotation changes it,
-  # and a touch is a point on the picture the viewer sees, so the input thread
-  # reads these rather than the panel it was started with.
-  gWidth = 1280
-  gHeight = 800
 
 proc frameFile(d: Driver): string = d.dir / "frame.bin"
 
@@ -136,9 +139,9 @@ proc pack565(c: ColorRGBX): uint16 {.inline.} =
   ((c.r shr 3).uint16 shl 11) or ((c.g shr 2).uint16 shl 5) or (c.b shr 3).uint16
 
 proc copyFrame(d: Driver, image: Image) =
-  ## The image is what the scene drew, already turned by the host when the
-  ## frame has a rotation (`drivers.render`): its width and height are the
-  ## picture the viewer sees, and a rotation only swaps them, so a slot fits.
+  ## The image is the scene as it was drawn: the driver told the host it turns
+  ## frames itself (`rotates = true`), so a rotation only swapped its width and
+  ## height and the app draws it turned by `hdr[6]`. A slot still fits.
   let width = image.width
   let height = image.height
   if width <= 0 or height <= 0 or width * height * 2 > d.slotBytes:
@@ -159,8 +162,6 @@ proc copyFrame(d: Driver, image: Image) =
   d.hdr[2] = height.uint32
   d.hdr[3] = width.uint32
   d.hdr[6] = renderRotation().uint32
-  gWidth = width
-  gHeight = height
 
 proc publish(d: Driver) =
   ## The release store: every pixel byte and the geometry that describes them
@@ -246,9 +247,9 @@ proc inputLoop(args: InputArgs) {.thread.} =
     let chunk = cast[cstring](buffer)
     for i in 0 ..< got:
       if chunk[i] == '\n':
-        # The panel's size is whatever the last render handed over: a rotation
-        # changes it, and a touch is in the picture the viewer sees.
-        handleLine(line, gWidth, gHeight)
+        # The panel is fixed (the app locks its window): a touch arrives in
+        # the panel's own pixels and the runtime turns it by `rotate`.
+        handleLine(line, args.width, args.height)
         line.setLen(0)
       elif chunk[i] != '\r':
         line.add(chunk[i])
@@ -273,20 +274,26 @@ proc init*(frameOS: DriverContext): Driver =
   )
   if not result.openFrameFile(width, height):
     result.logEvent("android:frame:error", %*{"path": result.frameFile})
-  # The panel takes RGB565 as it is: the runtime keeps one such canvas and
-  # draws into it, so a render costs a copy and nothing else.
-  reportPanelCanvas(width, height, PanelCanvasRgb565)
+  # The panel takes RGB565 as it is, and it never changes size: the app is
+  # locked to the display's natural orientation and turns the picture on its
+  # own canvas, so the host hands the scene over unturned and keeps one 565
+  # canvas for every frame.
   var name = getEnv(SocketEnv, SocketName)
-  var args = InputArgs()
+  var args = InputArgs(width: width, height: height)
   for i in 0 ..< min(name.len, args.name.len - 1):
     args.name[i] = name[i]
   createThread(inputThread, inputLoop, args)
   result.logEvent("android:frame:ready", %*{"width": width, "height": height,
-    "file": result.frameFile, "socket": name})
+    "rotates": true, "file": result.frameFile, "socket": name})
 
 proc render*(self: Driver, image: Image) =
   if self.map == nil or image.isNil:
     return
+  # The host polls this on the render thread and folds it in after the call
+  # (frameos/driver_render_hint), so it is said here: a `threadvar` written at
+  # init is not what the render thread reads. The panel is fixed; the app
+  # turns the picture on its own canvas.
+  reportPanelCanvas(self.panelWidth, self.panelHeight, PanelCanvasRgb565, rotates = true)
   try:
     self.copyFrame(image)
     self.publish()
