@@ -12,6 +12,7 @@ import frameos/config
 import frameos/device_setup
 import frameos/event_log
 import frameos/event_loop
+from frameos/input_state import initInputState
 import frameos/interpreter
 from frameos/js_runtime/app_runtime import pumpJsAsync, nextJsAsyncMs
 import frameos/display_detect
@@ -1044,6 +1045,15 @@ proc runtimeCommand(self: RunnerThread, command: RuntimeCommand, payload: JsonNo
       # The logger and metrics threads run on copies, not on this ref.
       applyLoggerSettings(self.frameConfig)
       applyMetricsSettings(self.frameConfig)
+      # A reload is how a display rotation reaches this runtime: the panel's
+      # size (and rotation) changed, and `input_state` copies the geometry when
+      # the loop is made, so a touch would be read against the old panel. The
+      # browser preview re-makes its input state for the same reason.
+      if not self.eventLoop.isNil:
+        let loop = EventLoop(self.eventLoop)
+        let keyboardAt = loop.inputState.keyboardAt
+        loop.inputState = initInputState(self.frameConfig)
+        loop.inputState.keyboardAt = keyboardAt
     except Exception as e:
       self.logger.log(%*{"event": "reload:config:error", "error": e.msg, "stacktrace": e.getStackTrace()})
     reloadInterpretedScenes(self.logger)
