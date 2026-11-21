@@ -66,6 +66,7 @@ public class MainActivity extends Activity {
     private volatile int rotate = 0;                      // the picture's turn
     private volatile int requestedRotate = -1;            // the last rotate asked for
     private volatile int deviceRotate = -1;               // the settled physical angle
+    private volatile long lastRotateMs;                   // when the last save landed
 
     private Frame view;
     private volatile OutputStream out;
@@ -73,6 +74,7 @@ public class MainActivity extends Activity {
     private boolean served;
     private boolean drawnOnce;
     private volatile long reloadStartedMs;
+    private volatile long lastNoFrameMs;
     private OrientationEventListener orientation;
     private Runnable rotateRunnable;
     private volatile int pendingRotate = -1;
@@ -162,12 +164,18 @@ public class MainActivity extends Activity {
                 int target = -1;
                 synchronized (lock) {
                     for (int i = 0; i < SLOTS; i++) {
-                        if (!busy[i] && slots[i] != null && i != newest) { target = i; break; }
+                        // Never a slot the view may repaint while this copies:
+                        // the newest pending one, and the last one it drew.
+                        if (!busy[i] && slots[i] != null && i != newest && i != lastSlot) {
+                            target = i;
+                            break;
+                        }
                     }
                     if (target < 0) { sleep(2); continue; }
                     busy[target] = true;
                 }
                 slots[target].copyPixelsFromBuffer(slice);
+                if (System.currentTimeMillis() - lastRotateMs < 3000) logIfUniform(slots[target], w, h, rot);
                 synchronized (lock) {
                     newest = target;
                     busy[target] = false;
@@ -191,8 +199,32 @@ public class MainActivity extends Activity {
         }
     }
 
-    private MappedByteBuffer mapFrame(int headerBytes) {
-        try {
+    /**
+     * A frame that is one flat colour after a turn is the grey flash some
+     * rotations show; say which it was so the next one can be told apart from
+     * an emulator glitch.
+     */
+    private void logIfUniform(Bitmap frame, int w, int h, int rot) {
+        int sx = Math.max(1, w / 12), sy = Math.max(1, h / 12);
+        int min = 255, max = 0;
+        long sum = 0;
+        int n = 0;
+        for (int y = 0; y < h; y += sy) {
+            for (int x = 0; x < w; x += sx) {
+                int p = frame.getPixel(x, y);
+                int lum = (((p >> 16) & 255) * 77 + ((p >> 8) & 255) * 150 + (p & 255) * 29) >> 8;
+                sum += lum;
+                n++;
+                if (lum < min) min = lum;
+                if (lum > max) max = lum;
+            }
+        }
+        if (max - min < 16) {
+            Log.i(TAG, "uniform frame lum=" + (sum / n) + " " + w + "x" + h + " rot=" + rot);
+        }
+    }
+
+    private MappedByteBuffer mapFrame(int headerBytes) {        try {
             File file = new File(DIR, "frame.bin");
             if (!file.exists() || file.length() < headerBytes) return null;
             RandomAccessFile raf = new RandomAccessFile(file, "r");
@@ -268,7 +300,14 @@ public class MainActivity extends Activity {
 
         @Override protected void onDraw(Canvas canvas) {
             int slot = host.takeFrameSlot();
-            if (slot < 0) return;
+            if (slot < 0) {
+                long now = System.currentTimeMillis();
+                if (now - host.lastNoFrameMs > 1000) {
+                    host.lastNoFrameMs = now;
+                    Log.i(TAG, "draw with no frame");
+                }
+                return;
+            }
             Bitmap frame = host.frameBitmap(slot);
             if (frame == null) {
                 host.doneWithSlot(slot);
@@ -452,6 +491,7 @@ public class MainActivity extends Activity {
                     "{\"rotate\":" + deg + "}", cookie);
             if (code == 401) sessionCookie = null;
             if (code == 200) {
+                lastRotateMs = System.currentTimeMillis();
                 Log.i(TAG, "rotate " + deg + ": http 200");
                 return true;
             }
