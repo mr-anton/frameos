@@ -115,10 +115,10 @@ already a panel pixel. The app sends it as is, and the runtime's
 (`180` included). No inverse transform in the app or the driver.
 
 The app's `requestedRotate` is written before the save and cleared on failure;
-a failed save (the runtime may still be starting) is retried every 3 s while
-the physical angle stays put. `width`/`height` in `frame.json` stay the
-panel's, so the driver's panel hint is true for the life of the process and the
-runtime never falls back to an RGBA canvas.
+a failed save (the runtime may still be starting) is retried with a backoff
+from 3 s up to 60 s while the physical angle stays put. `width`/`height` in
+`frame.json` stay the panel's, so the driver's panel hint is true for the life
+of the process and the runtime never falls back to an RGBA canvas.
 
 ## On a control plane
 
@@ -153,10 +153,13 @@ docker run --rm --platform linux/amd64 \
 
 The rest of the stand is the release rootfs: Debian bookworm arm64, the
 `frameos-<version>-debian-bookworm-arm64` tarball, `libssl.so.1.1` (the
-release binary is built against OpenSSL 1.1), `ca-certificates` and a
-`resolv.conf`. On the device: `chroot`, start the runtime with
-`FRAMEOS_ANDROID_DIR=/ao`, then start the app; it maps `frame.bin` and binds
-the socket.
+release binary is built against OpenSSL 1.1; the runtime built from this tree
+uses the rootfs's OpenSSL 3), `ca-certificates` and a `resolv.conf`. On the
+device: `chroot`, start the runtime with `FRAMEOS_ANDROID_DIR=/ao`, then start
+the app; it maps `frame.bin` and binds the socket. Run the emulator with
+`-gpu host`: `-gpu swiftshader_indirect` can lose the host window's
+`DisplaySurfaceGl` on a rotation and show a grey window, while the guest
+framebuffer (`screencap`) stays correct.
 
 `frame.json` on that stand: `device: "android.frame"`, `width`/`height` equal to
 the screen, `frameHost: "0.0.0.0"` (so a control plane reaches the frame's admin
@@ -182,10 +185,12 @@ change scenes from the screen:
   create a file in the boot directory under SELinux.
 - The admin password is a constant in the prototype app; a product build
   generates it and shows it to the owner.
-- The emulator's software renderer and Block Drop's 0.03 s interval give about
-  32 fps in the app; the driver's copy is 0.07–0.7 ms. Before the panel hint
-  was reported from `render` (where the host polls it), the runtime fell back
-  to an RGBA canvas and the driver packed every pixel — the app showed 2 fps.
+- The emulator (run it with `-gpu host`) and Block Drop's 0.03 s interval give
+  about 32 fps in the app; the driver's copy is 0.1–1 ms. Before the panel
+  hint was reported from `render` (where the host polls it), the runtime fell
+  back to an RGBA canvas and the driver packed every pixel — the app showed
+  2 fps. With `-gpu swiftshader_indirect` the emulator window can lose its
+  `DisplaySurfaceGl` and go grey while the guest framebuffer is still fine.
 
 ## Tests
 

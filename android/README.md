@@ -18,7 +18,7 @@ No WebView, no libraries, one Activity.
   install over the last build.
 
 ```sh
-./build.sh          # → out/app.apk (~17 KB)
+./build.sh          # → out/app.apk (~20 KB)
 ```
 
 The runtime, the driver and the emulator stand are described in
