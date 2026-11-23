@@ -4,17 +4,21 @@
 ## A frame whose glass is an Android app has no `/dev/fb0` and no evdev. This
 ## driver is its panel: the runtime draws into an RGB565 canvas it keeps
 ## (`reportPanelCanvas`), every render copies that canvas into one of two slots
-## of a memory-mapped file (`$FRAMEOS_ANDROID_DIR/frame.bin`), and a thread
-## reads touches from the app and hands them to the host as `DriverInputEvent`s
-## (`frameos/channels.sendInputEvent`).
+## of shared memory, and a thread reads touches from the app and hands them to
+## the host as `DriverInputEvent`s (`frameos/channels.sendInputEvent`).
+##
+## The memory is an ashmem region the app allocates and maps (`ShmFdEnv`: its
+## fd, inherited). With no such fd the region is a memory-mapped file
+## (`$FRAMEOS_ANDROID_DIR/frame.bin`) instead — a stand on a host, where the two
+## processes have no other way to name the same pages.
 ##
 ## The panel never changes size: the app is locked to the display's natural
 ## orientation and turns the picture on its own canvas (`rotates = true`), so
 ## the driver is handed the scene as it was drawn and the app draws it turned
 ## by the `rotate` in the header. A rotation only swaps width and height, so a
-## slot still fits and the file never grows.
+## slot still fits and the region never grows.
 ##
-## The file:
+## What either side maps:
 ##
 ##     u32 magic 'ARMF', width, height, stride, slotSeq, frames, rotate,
 ##     panelWidth << 16 | panelHeight
@@ -45,10 +49,16 @@ import frameos/channels as hostChannels
 
 const
   DirEnv* = "FRAMEOS_ANDROID_DIR"
-    ## Where `frame.bin` lives; the app maps the same file.
+    ## Where `frame.bin` lives; the app maps the same file. Unused when the
+    ## app hands over an ashmem region (`ShmFdEnv`): then there is no file.
   SocketEnv* = "FRAMEOS_ANDROID_SOCK"
-    ## The abstract socket name the app binds. Default: `SocketName`.
+    ## The abstract socket name the app binds for touch. Default: `SocketName`.
   SocketName* = "frameos-input"
+  ShmSocketEnv* = "FRAMEOS_ANDROID_SHM_SOCK"
+    ## Where the app hands over the frame's region: its fd, in SCM_RIGHTS. A
+    ## process Android spawns cannot inherit a fd, and two processes have no
+    ## other way to name the same memory without a path on the flash.
+  ShmSocketName* = "frameos-shm"
   HeaderWords = 8
   Magic = 0x464D5241'u32
     ## "ARMF": a reader that does not know this file refuses it.
@@ -67,6 +77,8 @@ type
     height*: int
     slotBytes*: int
     fd*: cint
+    shmFd*: cint
+    shmBytes*: int
     map*: pointer
     hdr*: ptr UncheckedArray[uint32]
     seq*: uint32
@@ -78,6 +90,29 @@ type
     name*: array[64, char]
     width*: int
     height*: int
+
+  ## The three C pieces of an SCM_RIGHTS message (no Nim wrapper for them).
+  IoVec {.importc: "struct iovec", header: "<sys/uio.h>", bycopy, completeStruct.} = object
+    iovBase {.importc: "iov_base".}: pointer
+    iovLen {.importc: "iov_len".}: csize_t
+  MsgHdr {.importc: "struct msghdr", header: "<sys/socket.h>", bycopy, completeStruct.} = object
+    msgName {.importc: "msg_name".}: pointer
+    msgNamelen {.importc: "msg_namelen".}: SockLen
+    msgIov {.importc: "msg_iov".}: ptr IoVec
+    msgIovlen {.importc: "msg_iovlen".}: csize_t
+    msgControl {.importc: "msg_control".}: pointer
+    msgControllen {.importc: "msg_controllen".}: csize_t
+    msgFlags {.importc: "msg_flags".}: cint
+  Cmsghdr {.importc: "struct cmsghdr", header: "<sys/socket.h>", bycopy, completeStruct.} = object
+    cmsgLen {.importc: "cmsg_len".}: csize_t
+    cmsgLevel {.importc: "cmsg_level".}: cint
+    cmsgType {.importc: "cmsg_type".}: cint
+
+const
+  CmsgSpaceInt = sizeof(Cmsghdr) + sizeof(cint)
+
+proc cRecvMsg(fd: cint, msg: ptr MsgHdr, flags: cint): int {.
+  importc: "recvmsg", header: "<sys/socket.h>".}
 
 var
   inputThread: Thread[InputArgs]
@@ -94,15 +129,36 @@ proc logEvent(d: Driver, event: string, extra: JsonNode = nil) =
   else:
     echo payload
 
-# ------------------------------------------------------------------ the file
+# ------------------------------------------------------------------ the frame
+
+proc initHeader(d: Driver, width, height: int) =
+  d.hdr = cast[ptr UncheckedArray[uint32]](d.map)
+  d.hdr[0] = Magic
+  d.hdr[1] = width.uint32 # image width, rewritten per frame
+  d.hdr[2] = height.uint32 # image height
+  d.hdr[3] = width.uint32 # stride, in pixels
+  d.hdr[4] = 0 # slotSeq
+  d.hdr[5] = 0 # frames published
+  d.hdr[6] = 0 # the frame's rotation, degrees
+  d.hdr[7] = (d.panelWidth.uint32 shl 16) or d.panelHeight.uint32
+  d.seq = 0
+
+proc openShm(d: Driver, width, height: int, bytes: int): bool =
+  ## The app's ashmem region: it sized and mapped it already, so there is
+  ## nothing to create. A region shorter than the frame would fault on the
+  ## pages past its end, so the size is checked, never assumed.
+  if d.shmBytes > 0 and bytes > d.shmBytes:
+    return false
+  d.map = mmap(nil, bytes, PROT_READ or PROT_WRITE, MAP_SHARED, d.shmFd, 0.Off)
+  if d.map == MAP_FAILED:
+    return false
+  d.initHeader(width, height)
+  true
 
 proc openFrameFile(d: Driver, width, height: int): bool =
   ## Creates the file and maps it. The size never shrinks: a file that gets
   ## shorter under an app's live mapping is a SIGBUS in that app (a page past
   ## the new end cannot be materialised), so the panel can only grow.
-  d.width = width
-  d.height = height
-  d.slotBytes = width * height * 2
   let bytes = HeaderWords * 4 + d.slotBytes * 2
   try:
     createDir(d.dir)
@@ -124,17 +180,16 @@ proc openFrameFile(d: Driver, width, height: int): bool =
   d.map = mmap(nil, bytes, PROT_READ or PROT_WRITE, MAP_SHARED, d.fd, 0.Off)
   if d.map == MAP_FAILED:
     return false
-  d.hdr = cast[ptr UncheckedArray[uint32]](d.map)
-  d.hdr[0] = Magic
-  d.hdr[1] = width.uint32 # image width, rewritten per frame
-  d.hdr[2] = height.uint32 # image height
-  d.hdr[3] = width.uint32 # stride, in pixels
-  d.hdr[4] = 0 # slotSeq
-  d.hdr[5] = 0 # frames published
-  d.hdr[6] = 0 # the frame's rotation, degrees
-  d.hdr[7] = (d.panelWidth.uint32 shl 16) or d.panelHeight.uint32
-  d.seq = 0
+  d.initHeader(width, height)
   true
+
+proc openFrame(d: Driver, width, height: int): bool =
+  d.width = width
+  d.height = height
+  d.slotBytes = width * height * 2
+  if d.shmFd >= 0:
+    return d.openShm(width, height, HeaderWords * 4 + d.slotBytes * 2)
+  d.openFrameFile(width, height)
 
 proc slotPtr(d: Driver, index: int): ptr UncheckedArray[uint8] =
   cast[ptr UncheckedArray[uint8]](cast[int](d.map) + HeaderWords * 4 + index * d.slotBytes)
@@ -228,6 +283,43 @@ proc connectInput(name: cstring): cint =
     return -1
   cint(fd)
 
+proc requestShm(name: cstring): tuple[fd: cint, bytes: int] =
+  ## Asks the app for its frame region: one text (the size) and the ashmem fd
+  ## attached. Retried, because the app opens its socket while this process is
+  ## already coming up.
+  result = (-1.cint, 0)
+  for _ in 0 ..< 40:
+    let conn = connectInput(name)
+    if conn < 0:
+      sleep(300)
+      continue
+    var ask = "F\n"
+    discard posix.write(conn, cast[pointer](addr ask[0]), ask.len)
+    var text: array[32, char]
+    zeroMem(addr text, sizeof(text))
+    var iov = IoVec(iovBase: addr text[0], iovLen: csize_t(text.len - 1))
+    var control: array[CmsgSpaceInt, byte]
+    var mh: MsgHdr
+    mh.msgIov = addr iov
+    mh.msgIovlen = csize_t(1)
+    mh.msgControl = addr control[0]
+    mh.msgControllen = csize_t(control.len)
+    let got = cRecvMsg(conn, addr mh, 0)
+    discard posix.close(conn)
+    if got <= 0:
+      sleep(300)
+      continue
+    var bytes = 0
+    try:
+      bytes = parseInt($cast[cstring](addr text[0]))
+    except CatchableError:
+      bytes = 0
+    if mh.msgControllen >= CmsgSpaceInt:
+      let c = cast[ptr Cmsghdr](mh.msgControl)
+      if c.cmsgLevel == SOL_SOCKET and c.cmsgType == SCM_RIGHTS:
+        return (cast[ptr cint](cast[int](c) + sizeof(Cmsghdr))[], bytes)
+    sleep(300)
+
 proc inputLoop(args: InputArgs) {.thread.} =
   ## One client (the app), blocking. A touch costs a read and a channel send,
   ## not a render, so a scene asleep on a long interval hears it at once.
@@ -275,9 +367,21 @@ proc init*(frameOS: DriverContext): Driver =
     logger: frameOS.logger,
     panelWidth: width,
     panelHeight: height,
+    shmFd: -1,
+    fd: -1,
   )
-  if not result.openFrameFile(width, height):
-    result.logEvent("android:frame:error", %*{"path": result.frameFile})
+  # The picture's memory first: the app hands over its region, or the driver
+  # falls back to a file on a stand that has no app (the host, the emulator).
+  var shm = getEnv(ShmSocketEnv, ShmSocketName)
+  var shmName: array[64, char]
+  for i in 0 ..< min(shm.len, shmName.len - 1):
+    shmName[i] = shm[i]
+  let given = requestShm(cast[cstring](addr shmName[0]))
+  result.shmFd = given.fd
+  result.shmBytes = given.bytes
+  if not result.openFrame(width, height):
+    result.logEvent("android:frame:error", %*{
+      "path": (if result.shmFd >= 0: "ashmem " & $result.shmFd else: result.frameFile)})
   # The panel takes RGB565 as it is, and it never changes size: the app is
   # locked to the display's natural orientation and turns the picture on its
   # own canvas, so the host hands the scene over unturned and keeps one 565
@@ -288,7 +392,8 @@ proc init*(frameOS: DriverContext): Driver =
     args.name[i] = name[i]
   createThread(inputThread, inputLoop, args)
   result.logEvent("android:frame:ready", %*{"width": width, "height": height,
-    "rotates": true, "file": result.frameFile, "socket": name})
+    "rotates": true, "shm": result.shmFd >= 0, "file": result.frameFile,
+    "socket": name})
 
 proc render*(self: Driver, image: Image) =
   if self.map == nil or image.isNil:

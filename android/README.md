@@ -10,21 +10,28 @@ No WebView, no libraries, one Activity.
   that saves the device's physical angle through the runtime's frame API.
 - `src/net/frameos/frameview/Panel.java` — the panel's own settings over the
   picture: orientation (auto or a fixed turn), brightness, keep-awake, status,
-  redraw / restart the runtime, Android settings, leave the frame. Four
-  fingers on the glass open and close it; a first start opens it once.
+  redraw / restart the runtime, Android settings, leave the frame. A hold in
+  the top-left corner opens and closes it; a first start opens it once.
 - `AndroidManifest.xml` — `HOME` + `LAUNCHER`, `singleTask`, locked to the
   panel's natural orientation, `configChanges` for every configuration that
   must not recreate the activity.
+- `assets/bin/` — `proot` (Termux, armv7) with its `loader` and two bionic
+  libs: the app runs the runtime in the Debian rootfs under `files/rootfs` as
+  its own child, with no root. `jni/frameosshm.c` is the one native piece: the
+  frame's ashmem fd goes to the runtime in `SCM_RIGHTS`, because Android's
+  process spawn inherits no fd but 0/1/2.
 - `build.sh` — builds and signs the APK with the SDK tools (no Gradle). The
   signing key is never in the repository: pass `ANDROID_KEYSTORE` /
   `ANDROID_KEYSTORE_PASS` / `ANDROID_KEY_ALIAS`, or a throwaway key is generated
   beside the sources (`.debug.keystore`, gitignored) and reused, so updates
-  install over the last build.
+  install over the last build. The native half builds with the NDK
+  (`$ANDROID_HOME/ndk/*`, armeabi-v7a + arm64) into `lib/` of the APK.
 
 ```sh
-./build.sh          # → out/app.apk (~20 KB)
+./build.sh          # → out/app.apk (~150 KB with proot and the native lib)
 ```
 
-The runtime, the driver and the emulator stand are described in
-`docs/android-frame.md`; the app reads `frame.bin` and dials `@frameos-input`
-(see the doc for both formats).
+The runtime, the driver and the stands are described in
+`docs/android-frame.md`: the app owns the picture's ashmem region and serves
+its fd on `@frameos-shm`, and dials/serves `@frameos-input` for touches (both
+formats in the doc).

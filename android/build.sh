@@ -17,11 +17,21 @@ ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
 
 rm -rf out && mkdir -p out/classes
 "$BT/aapt2" link -o out/app-unsigned.apk -I "$JAR" --manifest AndroidManifest.xml \
-  --min-sdk-version 21 --target-sdk-version 24
+  -A assets --min-sdk-version 21 --target-sdk-version 24
 javac --release 8 -classpath "$JAR" -d out/classes src/net/frameos/frameview/*.java
 "$BT/d8" --lib "$JAR" --min-api 21 --output out out/classes/net/frameos/frameview/*.class
+
+# The one native piece: passing the frame's fd to the runtime (jni/).
+CLANG=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/darwin-*/bin | sort -V | tail -1)
+for abi in armeabi-v7a:armv7a-linux-androideabi aarch64:aarch64-linux-android; do
+  dir="${abi%%:*}"; triple="${abi##*:}"
+  mkdir -p "out/lib/$dir"
+  "$CLANG/${triple}21-clang" -shared -fPIC -O2 -o "out/lib/$dir/libframeosshm.so" jni/frameosshm.c
+done
+
 cd out
 zip -q app-unsigned.apk classes.dex
+zip -qr app-unsigned.apk lib
 
 if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KEYPASS" -keypass "$KEYPASS" \

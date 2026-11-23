@@ -12,7 +12,9 @@ import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Bundle;
+import android.os.MemoryFile;
 import android.provider.Settings;
+import android.system.Os;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.OrientationEventListener;
@@ -27,6 +29,8 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -61,43 +65,36 @@ public class MainActivity extends Activity {
     private static final String DIR = "/data/local/tmp/rootfs/ao";
     private static final int HEADER_WORDS = 8;
     private static final int SLOTS = 3;
+    private static final int SHM_SLOTS = 2;   // what the driver publishes into
     private static final String SOCKET_NAME = "frameos-input";
-    // The runtime lives in a chroot under this rootfs. Everything it needs to
-    // come up is here, in the app: no scripts on the device.
-    // Inside `ao`: that directory is a tmpfs, so the log is RAM as well.
-    // Capped by the watchdog: an unbounded log would fill the tmpfs and leave
-    // no room for frame.bin on the next start.
-    private static final String RUNTIME_LOG = "/data/local/tmp/rootfs/ao/chroot.log";
+    // The runtime takes the frame's fd from this one (jni/frameosshm.c): an
+    // inherited fd is impossible, since Android closes every fd but 0/1/2 when
+    // it spawns a process.
+    private static final String SHM_SOCKET = "frameos-shm";
+    // The runtime's own output, capped: the frame has 1 GB of RAM and this
+    // file is the one thing the app writes to the flash besides its state.
     private static final long LOG_MAX_BYTES = 4L * 1024 * 1024;
-    private static final String RUNTIME_CMD =
-            "mount -t proc proc /data/local/tmp/rootfs/proc 2>/dev/null; "
-            + "mount -o bind /dev /data/local/tmp/rootfs/dev 2>/dev/null; "
-            + "mount -t sysfs sys /data/local/tmp/rootfs/sys 2>/dev/null; "
-            + "mkdir -p /data/local/tmp/rootfs/ao; ";
-    // frame.bin is shared memory, not storage: tmpfs keeps the page cache
-    // writeback off the flash, and the label is what lets this app
-    // (untrusted_app) keep mapping it. Only where `su -mns` works: a mount in
-    // a namespace this app cannot see would hide the picture, not save it.
-    private static final String TMPFS_MOUNT =
-            "mount -t tmpfs -o size=16m,context=u:object_r:shell_data_file:s0 "
-            + "tmpfs /data/local/tmp/rootfs/ao 2>/dev/null; ";
-    private static final String RUNTIME_CMD_REST =
-            "chmod 777 /data/local/tmp/rootfs/ao; "
-            + "chmod 666 /data/local/tmp/rootfs/ao/frame.bin 2>/dev/null; "
-            + "chmod 666 /data/local/tmp/rootfs/boot/frame.json 2>/dev/null; "
-            + "chroot /data/local/tmp/rootfs /usr/bin/env "
-            + "LD_PRELOAD=/opt/frameos/libshim.so FRAMEOS_ANDROID_DIR=/ao "
-            + "FRAMEOS_CONFIG=/boot/frame.json FRAMEOS_SCENES_JSON=/boot/scenes.json "
-            + "PATH=/usr/bin:/bin sh -c 'cd /opt/frameos && exec ./frameos'"
-            // The redirect is on the chroot command, not on the whole shell:
-            // the log is created after the tmpfs is mounted, or its pages would
-            // land on the eMMC under the mount.
-            + " >> " + RUNTIME_LOG + " 2>&1";
+
+    static {
+        try {
+            System.loadLibrary("frameosshm");
+        } catch (Throwable t) {
+            Log.w(TAG, "no libframeosshm: the runtime writes frame.bin instead");
+        }
+    }
+    private static native int sendFd(FileDescriptor socket, int fd, String msg);
 
     private final Object lock = new Object();
     private final Bitmap[] slots = new Bitmap[SLOTS];
     private final boolean[] busy = new boolean[SLOTS];
     private final int[] slotRotate = new int[SLOTS];   // the turn of that picture
+    // The picture lives in an ashmem region this app owns and the runtime maps
+    // by the inherited fd: RAM only, no file on the frame's flash, and no root
+    // for either side. `frameFd` is a dup so nothing closes it behind the map.
+    private MemoryFile frameMemory;
+    private int frameFd = -1;
+    private int frameBytes;
+    private ByteBuffer frameMap;
     private int newest = -1;           // a published frame the view has not drawn
     private volatile int lastSlot = -1; // the last frame that reached the screen
     private boolean running = true;
@@ -146,6 +143,7 @@ public class MainActivity extends Activity {
     // watchdog can look at an empty pidof meanwhile. While a start is pending
     // nothing else may start.
     private volatile boolean startPending;
+    private volatile Process runtime;
     // A wedged render loop keeps the process and its memory, and stops writing
     // to chroot.log. Every cycle writes there, and even a scene sleeping an
     // hour writes its line before the sleep, so silence is the signal.
@@ -181,6 +179,8 @@ public class MainActivity extends Activity {
         applyBrightness(prefs.getFloat("brightness", 0.8f));
         applyKeepOn(prefs.getBoolean("keepOn", true));
         ensureInput();
+        openFrameMemory();
+        if (frameFd >= 0) new Thread(this::serveShm, "frame-shm").start();
         startRuntime();
         new Thread(this::watchRuntime, "frame-watchdog").start();
         new Thread(this::readLoop, "frame-read").start();
@@ -203,64 +203,10 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Whether this `su` knows `-mns` (SuperSU's "enter this pid's mount
-     * namespace"). Probed once: on a ROM where it does not exist every root
-     * command falls back to the plain form and no tmpfs is mounted at all.
-     */
-    private static Boolean suMountNs;
-
-    private static boolean suHasMountNs() {
-        if (suMountNs == null) {
-            try {
-                Process p = Runtime.getRuntime().exec(new String[]{"su", "-mns",
-                        String.valueOf(android.os.Process.myPid()), "-c", "true"});
-                p.waitFor();
-                suMountNs = p.exitValue() == 0;
-            } catch (Exception e) {
-                suMountNs = false;
-            }
-        }
-        return suMountNs;
-    }
-
-    /** Runs a command as root and returns its stdout ("" when it cannot run). */
-    private String runSu(String command) {
-        try {
-            // `-mns`: this ROM gives every process its own mount namespace
-            // (SuperSU), so a mount made by a plain `su` shell is invisible to
-            // this app — frame.bin's tmpfs has to live in this process's
-            // namespace, where both the app and the runtime can see it. AOSP's
-            // `su` has no such flag (and no per-process namespaces), and there
-            // the plain form is right.
-            Process p = Runtime.getRuntime().exec(suHasMountNs()
-                    ? new String[]{"su", "-mns", String.valueOf(android.os.Process.myPid()),
-                                   "-c", command}
-                    : new String[]{"su", "-c", command});
-            StringBuilder out = new StringBuilder();
-            try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-                String line;
-                while ((line = in.readLine()) != null) out.append(line).append('\n');
-            }
-            p.waitFor();
-            return out.toString();
-        } catch (Exception e) {
-            Log.w(TAG, "su failed: " + e);
-            return "";
-        }
-    }
-
-    private String runtimePid() {
-        return runSu("pidof frameos").trim();
-    }
-
-    private static String quote(String s) {
-        return "'" + s.replace("'", "'\\''") + "'";
-    }
-
-    /**
-     * Starts the runtime unless it is already up. Detached (setsid), so it is
-     * not a child of this app: the app is the panel, the runtime is the frame,
-     * and both outlive each other's restarts.
+     * The runtime is this app's own child: no root, no chroot. proot (the
+     * Termux build, in `assets/`) gives it the Debian rootfs in the app's
+     * files, and the frame's ashmem fd comes in as an env value, so the two
+     * processes share the picture and nothing else.
      */
     private void startRuntime() {
         synchronized (lock) {
@@ -269,65 +215,139 @@ public class MainActivity extends Activity {
         }
         new Thread(() -> {
             try {
-                if (!runtimePid().isEmpty()) {
-                    // A runtime a previous app process started lives in that
-                    // process's mount namespace, with its own tmpfs: this one
-                    // would map an empty directory and never see a frame.
-                    Log.i(TAG, "runtime from an earlier app process, restarting it");
-                    stopRuntime();
+                stopRuntime();
+                File rootfs = new File(getFilesDir(), "rootfs");
+                File bin = new File(getFilesDir(), "bin");
+                if (!new File(rootfs, "opt/frameos/frameos").exists()) {
+                    Log.e(TAG, "no runtime in " + rootfs + ": provision it once (README)");
+                    return;
                 }
-                if (!runtimePid().isEmpty()) return;
-                runSu("setsid sh -c " + quote(RUNTIME_CMD
-                        + (suHasMountNs() ? TMPFS_MOUNT : "") + RUNTIME_CMD_REST)
-                        + " < /dev/null > /dev/null 2>&1 &");
-                // Stay "pending" until the process shows up, up to a minute:
-                // that is what keeps a second start from racing this one.
-                for (int i = 0; i < 60 && running; i++) {
-                    if (!runtimePid().isEmpty()) break;
-                    sleep(1000);
-                }
+                if (!extractTools(bin)) return;
+                ProcessBuilder pb = new ProcessBuilder(
+                        new File(bin, "proot").getPath(),
+                        "-r", rootfs.getPath(),
+                        "-b", "/dev", "-b", "/proc", "-b", "/sys",
+                        "-w", "/", "/usr/bin/env",
+                        "PATH=/usr/bin:/bin",
+                        "LD_PRELOAD=/opt/frameos/libshim.so",
+                        "FRAMEOS_ANDROID_DIR=/tmp",
+                        "FRAMEOS_CONFIG=/boot/frame.json",
+                        "FRAMEOS_SCENES_JSON=/boot/scenes.json",
+                        "/opt/frameos/frameos");
+                // proot's own pieces: its bionic libs, its loader, and a temp
+                // dir it can write (it names no path of the guest's).
+                pb.environment().put("LD_LIBRARY_PATH", bin.getPath());
+                pb.environment().put("PROOT_TMP_DIR", getFilesDir().getPath());
+                pb.environment().put("PROOT_LOADER", new File(bin, "loader").getPath());
+                // proot's ptrace accelerator trips on this kernel (3.10):
+                pb.environment().put("PROOT_NO_SECCOMP", "1");
+                pb.redirectErrorStream(true);
+                pb.redirectOutput(ProcessBuilder.Redirect.appendTo(runtimeLog()));
+                runtime = pb.start();
+                Log.i(TAG, "runtime pid " + runtimePid() + ", fd " + frameFd);
+            } catch (Exception e) {
+                Log.e(TAG, "runtime start failed: " + e);
             } finally {
                 synchronized (lock) { startPending = false; }
             }
         }, "frame-runtime").start();
     }
 
-    private void stopRuntime() {
-        runSu("killall frameos 2>/dev/null; sleep 1; killall -9 frameos 2>/dev/null");
+    private File runtimeLog() {
+        return new File(getFilesDir(), "frameos.log");
+    }
+
+    private boolean runtimeAlive() {
+        return alive(runtime);
+    }
+
+    /** `Process.isAlive` is API 26; `exitValue` throws while the process runs. */
+    private static boolean alive(Process p) {
+        if (p == null) return false;
+        try {
+            p.exitValue();
+            return false;
+        } catch (IllegalThreadStateException running) {
+            return true;
+        }
+    }
+
+    private int runtimePid() {        Process p = runtime;
+        try {
+            // The concrete class the framework spawns is its own; the pid is a
+            // field of it, not of java.lang.Process.
+            java.lang.reflect.Field f = p.getClass().getDeclaredField("pid");
+            f.setAccessible(true);
+            return (Integer) f.get(p);
+        } catch (Exception e) {
+            Log.w(TAG, "no pid of " + p.getClass().getName() + ": " + e);
+            return -1;
+        }
     }
 
     /**
-     * Keeps the runtime alive: the released image relies on systemd's
-     * Restart=always (the runtime quits on its own `restart` event) and
-     * WatchdogSec (a wedged render loop). In chroot this loop is both. A
-     * wedged runtime shows up as memory growth: 1 GB of RAM, no swap headroom.
+     * The proot build and its two libs travel in the APK: about 200 KB, and a
+     * frame that has them never needs the network or root to run its runtime.
+     */
+    private boolean extractTools(File bin) {
+        String[] names = {"proot", "loader", "libtalloc.so.2", "libandroid-shmem.so"};
+        if (!bin.isDirectory() && !bin.mkdirs()) return false;
+        for (String name : names) {
+            File target = new File(bin, name);
+            try {
+                if (target.length() == getAssets().open("bin/" + name).available()) continue;
+            } catch (Exception e) {
+                Log.e(TAG, "asset bin/" + name + ": " + e);
+                return false;
+            }
+            try (InputStream from = getAssets().open("bin/" + name);
+                 OutputStream to = new java.io.FileOutputStream(target)) {
+                byte[] buffer = new byte[8192];
+                int got;
+                while ((got = from.read(buffer)) > 0) to.write(buffer, 0, got);
+                target.setExecutable(true);
+            } catch (Exception e) {
+                Log.e(TAG, "extract bin/" + name + ": " + e);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void stopRuntime() {
+        Process p = runtime;
+        if (p != null) {
+            p.destroy();
+            runtime = null;
+        }
+    }
+
+    /**
+     * Keeps the runtime alive: a runtime that quits on its own `restart` event
+     * is simply started again, and a wedged one is caught by silence (the log
+     * stops growing; every render cycle writes there) or by memory growth on a
+     * 1 GB frame with no swap.
      */
     private void watchRuntime() {
         int high = 0;
         while (running) {
             sleep(15000);
             if (!running) return;
-            String pid = runtimePid();
-            if (pid.contains(" ")) {
-                // Two runtimes write the same frame.bin and both burn a core:
-                // keep none of them, the next pass starts one.
-                Log.w(TAG, "duplicate runtimes " + pid + ", restarting one");
-                stopRuntime();
-                high = 0;
-                startRuntime();
-                continue;
-            }
-            if (pid.isEmpty()) {
+            if (!alive(runtime)) {
                 high = 0;
                 lastLogChangeMs = System.currentTimeMillis();
                 startRuntime();
                 continue;
             }
-            long size = new File(RUNTIME_LOG).length();
+            long size = runtimeLog().length();
             if (size > LOG_MAX_BYTES) {
-                // Truncate in place: the runtime appends (>>), so it keeps
-                // writing at the new end and the tmpfs keeps its headroom.
-                runSu(": > " + RUNTIME_LOG);
+                // Truncate in place: the runtime appends, so it keeps writing at
+                // the new end.
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(runtimeLog(), false)) {
+                    // an empty write: the file keeps its inode for the child
+                } catch (Exception e) {
+                    Log.w(TAG, "log truncate: " + e);
+                }
                 size = 0;
             }
             long nowMs = System.currentTimeMillis();
@@ -342,8 +362,7 @@ public class MainActivity extends Activity {
                 startRuntime();
                 continue;
             }
-            String pages = runSu("cut -d' ' -f2 /proc/" + pid + "/statm 2>/dev/null").trim();
-            long kb = pages.matches("\\d+") ? Long.parseLong(pages) * 4 : 0;
+            long kb = rssKb(runtimePid());
             high = kb > 420000 ? high + 1 : 0;
             if (high >= 2) {
                 Log.w(TAG, "runtime wedged at " + kb + " KB, restarting");
@@ -351,6 +370,18 @@ public class MainActivity extends Activity {
                 high = 0;
                 startRuntime();
             }
+        }
+    }
+
+    /** The runtime's resident size: it is our child, so /proc is readable. */
+    private static long rssKb(int pid) {
+        if (pid <= 0) return 0;
+        try (BufferedReader in = new BufferedReader(
+                new InputStreamReader(new FileInputStream("/proc/" + pid + "/statm")))) {
+            String[] parts = in.readLine().trim().split(" ");
+            return Long.parseLong(parts[1]) * 4;   // pages, 4 KB each
+        } catch (Exception e) {
+            return 0;
         }
     }
 
@@ -366,10 +397,68 @@ public class MainActivity extends Activity {
         super.onPause();
     }
 
-    // ------------------------------------------------------------- the file
+    // ------------------------------------------------------------ the frame
+
+    /**
+     * The picture's memory: an ashmem region this app owns, sized for the panel
+     * and mapped here read-only. The runtime inherits the fd and maps the same
+     * pages (`FRAMEOS_ANDROID_SHM_FD` in the driver), so a frame is RAM and
+     * nothing else: no file to create, chmod or share a path to, and no root.
+     */
+    private void openFrameMemory() {
+        // Two slots, the driver's own count; a turned scene has the panel's
+        // pixels either way.
+        int bytes = HEADER_WORDS * 4 + SHM_SLOTS * width * height * 2;
+        frameBytes = bytes;
+        try {
+            frameMemory = new MemoryFile("frameos-frame", bytes);
+            FileDescriptor fd = (FileDescriptor) MemoryFile.class
+                    .getMethod("getFileDescriptor").invoke(frameMemory);
+            // A number this app picks, above anything the framework hands out
+            // here: dup2 gives it and leaves it off the close-on-exec list, which
+            // is what lets `su` and the runtime inherit it.
+            frameFd = 300;
+            while (new File("/proc/self/fd/" + frameFd).exists()) frameFd++;
+            Os.dup2(fd, frameFd);
+            frameMap = new FileInputStream(fd).getChannel()
+                    .map(FileChannel.MapMode.READ_ONLY, 0, bytes);
+            frameMap.order(ByteOrder.LITTLE_ENDIAN);
+            Log.i(TAG, "ashmem " + bytes + " bytes, fd " + frameFd);
+        } catch (Exception e) {
+            Log.w(TAG, "ashmem failed, the runtime falls back to frame.bin: " + e);
+            frameMap = null;
+            frameFd = -1;
+        }
+    }
+
+    /**
+     * Hands the frame's region to the runtime: the fd travels in SCM_RIGHTS
+     * with its size, on a socket of its own so the touch stream stays a stream
+     * of lines.
+     */
+    private void serveShm() {
+        LocalServerSocket server;
+        try {
+            server = new LocalServerSocket(SHM_SOCKET);
+        } catch (Exception e) {
+            Log.w(TAG, "no shm socket: " + e);
+            return;
+        }
+        while (running) {
+            try (LocalSocket peer = server.accept()) {
+                if (frameFd < 0) continue;
+                FileDescriptor fd = (FileDescriptor) LocalSocket.class
+                        .getMethod("getFileDescriptor").invoke(peer);
+                int sent = sendFd(fd, frameFd, String.valueOf(frameBytes));
+                Log.i(TAG, "frame fd " + frameFd + " -> runtime (" + sent + " bytes)");
+            } catch (Throwable e) {
+                Log.w(TAG, "shm peer: " + e);
+            }
+        }
+    }
 
     private void readLoop() {
-        MappedByteBuffer map = null;
+        ByteBuffer map = null;
         int headerBytes = HEADER_WORDS * 4;
         int seen = -1;
         long lastReport = System.currentTimeMillis();
@@ -479,17 +568,16 @@ public class MainActivity extends Activity {
         }
     }
 
-    private MappedByteBuffer mapFrame(int headerBytes) {        try {
-            File file = new File(DIR, "frame.bin");
-            if (!file.exists() || file.length() < headerBytes) return null;
-            RandomAccessFile raf = new RandomAccessFile(file, "r");
-            MappedByteBuffer map = raf.getChannel()
-                    .map(FileChannel.MapMode.READ_ONLY, 0, file.length());
-            map.order(ByteOrder.LITTLE_ENDIAN);
-            if (map.getInt(0) != 0x464D5241) return null;
+    private ByteBuffer mapFrame(int headerBytes) {
+        try {
+            ByteBuffer map = frameMap != null
+                    ? frameMap.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+                    : mapFrameFile(headerBytes);
+            if (map == null) return null;
+            if (map.getInt(0) != 0x464D5241) return null;  // the driver is not up yet
             width = map.getInt(4);
             height = map.getInt(8);
-            Log.i(TAG, "frame.bin " + width + "x" + height);
+            Log.i(TAG, "frame " + width + "x" + height + (frameMap != null ? " in ashmem" : " from frame.bin"));
             // The runtime is up (it wrote the file): a fixed angle the first
             // save could not deliver yet is sent now, not left to the backoff.
             if (storedRotate >= 0 && requestedRotate != storedRotate) requestRotate(storedRotate);
@@ -506,6 +594,16 @@ public class MainActivity extends Activity {
             Log.w(TAG, "map failed: " + e);
             return null;
         }
+    }
+
+    /** The stand's fallback: a runtime with no region passed writes a file. */
+    private ByteBuffer mapFrameFile(int headerBytes) throws Exception {
+        File file = new File(DIR, "frame.bin");
+        if (!file.exists() || file.length() < headerBytes) return null;
+        RandomAccessFile raf = new RandomAccessFile(file, "r");
+        return raf.getChannel()
+                .map(FileChannel.MapMode.READ_ONLY, 0, file.length())
+                .order(ByteOrder.LITTLE_ENDIAN);
     }
 
     // ------------------------------------------------------------- the view
@@ -801,7 +899,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 note = "Restart FrameOS failed: " + e;
             }
-            for (int i = 0; i < 20 && !runtimePid().isEmpty(); i++) sleep(500);
+            for (int i = 0; i < 20 && runtimeAlive(); i++) sleep(500);
             startRuntime();
             final String message = note;
             runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_SHORT).show());

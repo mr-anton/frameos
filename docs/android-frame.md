@@ -10,13 +10,14 @@ FrameOS runtime (the release binary, arm64, inside a Debian rootfs)
   └─ drivers/androidFrame.so   (frameos/src/drivers/androidFrame)
         ├─ reportPanelCanvas(RGB565, rotates) → the runtime keeps one 565
         │                                       canvas and hands it the scene
-        ├─ render(image)             → copies it into a slot of frame.bin
+        ├─ render(image)             → copies it into a slot of the app's
+        │                              ashmem region (the fd comes over a socket)
         └─ input thread              → dials the app's abstract socket and
                                        sends DriverInputEvents to the host
                                               ↓
 android/ (the app)
-        ├─ maps frame.bin, paints the newest slot (3 slots, never overwrite one
-        │  that is drawn or waiting)
+        ├─ owns the region, maps it, paints the newest slot (3 slots, never
+        │  overwrite one that is drawn or waiting)
         ├─ touches → "d/m/u x y" lines on the socket
         ├─ is the HOME screen: starts on boot, Home never leaves it
         └─ on a physical turn saves `rotate` through the runtime's frame API
@@ -24,7 +25,9 @@ android/ (the app)
 
 ## The transport
 
-`frame.bin` (`$FRAMEOS_ANDROID_DIR`, default `/tmp/frameos-android`):
+The picture lives in an **ashmem region the app owns**, mapped by both
+processes: the app allocates and maps it read-only, the runtime maps the same
+pages as its frame buffer. Nothing about a frame touches the flash.
 
 ```
 u32 'ARMF', width, height, stride, slotSeq, frames, rotate,
@@ -36,23 +39,28 @@ then two RGB565 slots of width * height * 2 bytes
 in memory (a release store), so a reader that sees the new word reads a whole
 picture. `width`/`height` are the scene as the runtime drew it (the panel's
 dims, swapped at 90/270), `rotate` is the turn the app applies while drawing,
-and the panel word is fixed (`1280 << 16 | 800` in the stand). The file never
-shrinks: a shorter file under a live mapping is a `SIGBUS` in the app, so a
-panel can only grow. A rotation swaps width and height and needs no new file —
-a slot still fits.
+and the panel word is fixed (`1280 << 16 | 800` in the stand). The region is
+sized once, for the panel: a rotation swaps width and height, so a slot still
+fits and the size never has to change (a mapping that shrinks under a reader is
+a `SIGBUS`).
 
-The file is shared memory, not storage: on the Android frame the app mounts a
-16 MB tmpfs (`context=u:object_r:shell_data_file:s0`) over the directory before
-it starts the runtime, so a frame never reaches the eMMC through the page
-cache. Every process on that ROM has its own mount namespace, so the mount and
-the runtime are both made with `su -mns <app pid>` — a plain `su` shell's mount
-is invisible to the app — and the driver creates the file `0666` (`fchmod`: the
-umask under `su` is 077). The runtime's log sits beside the rootfs
-(`/data/local/tmp/rootfs/chroot.log`), outside the tmpfs.
+**The fd travels, not a path.** A process Android spawns inherits no fd but
+0/1/2 — `java.lang.Process` closes the rest — so the app hands the region over
+on an abstract socket of its own (`@frameos-shm`): the driver connects, writes
+`F\n`, and reads back the size as text with the fd attached in `SCM_RIGHTS`
+(`android/jni/frameosshm.c` is the one native piece, 40 lines; the driver's
+`requestShm` is the other side). Reopening `/proc/<pid>/fd/<n>` is not an
+option: on this kernel it opens a fresh, empty ashmem region (`mmap` fails with
+`EINVAL`).
 
-The app owns the socket — an **abstract** one (`@frameos-input`), so there is no
-file and no SELinux file label the runtime would have to be allowed to connect
-to (a `shell_data_file` socket is refused to an Android app:
+`$FRAMEOS_ANDROID_DIR/frame.bin` remains as the fallback for a stand with no
+app, or an app that could not make a region: same layout, one memory-mapped
+file the driver creates (`0666`), never resized downward. The emulator stand
+runs that way.
+
+The app owns the touch socket — an **abstract** one (`@frameos-input`), so there
+is no file and no SELinux file label the runtime would have to be allowed to
+connect to (a `shell_data_file` socket is refused to an Android app:
 `avc: denied … tclass=sock_file`). The driver dials it and reconnects when the
 app restarts; input is `d x y` / `m x y` / `u x y` / `c` in panel pixels, turned
 into `dikPointerDown` / `dikPointerAbs` / `dikPointerUp` / `dikPointerCancel`
@@ -106,9 +114,8 @@ the device's turn counter-clockwise while frame.json's `rotate` and
 (`(360 - angle) % 360`) before it is saved. A turn saves
 `rotate` through the runtime's own frame API (`POST /api/frames/<id>`,
 `{"rotate": 90}`) with the reused admin session: the runtime writes
-`frame.json` atomically as root and reloads itself. The app cannot create a
-file in the boot directory — SELinux refuses `untrusted_app` an `add_name`
-there — and the runtime's writer is the one that already exists.
+`frame.json` atomically and reloads itself. The app never writes that file —
+the runtime's writer is the only one, which also keeps the two from racing.
 
 The runtime then renders the scene at the turned size (`800×1280` at 90/270)
 into its kept RGB565 canvas; the driver copies it and the app turns it when it
@@ -125,19 +132,47 @@ already a panel pixel. The app sends it as is, and the runtime's
 
 The app's `requestedRotate` is written before the save and cleared on failure;
 a failed save (the runtime may still be starting) is retried with a backoff
-from 3 s up to 60 s while the physical angle stays put, and again once
-`frame.bin` appears (the fixed angle's first save usually beats the runtime).
+from 3 s up to 60 s while the physical angle stays put, and again once the
+first frame appears (the fixed angle's first save usually beats the runtime).
 `width`/`height` in `frame.json` stay the panel's, so the driver's panel hint is
 true for the life of the process and the runtime never falls back to an RGBA
 canvas.
 
+### The runtime: a proot child, no root
+
+The app runs the runtime itself — `proot` (the Termux build, armv7) in
+`assets/bin/` with its `loader` and two bionic libs, ~200 KB — over the Debian
+rootfs in the app's files (`files/rootfs`, provisioned once). No root, no
+chroot, no `su`:
+
+```
+proot -r <files>/rootfs -b /dev -b /proc -b /sys -w / /usr/bin/env
+  PATH=/usr/bin:/bin LD_PRELOAD=/opt/frameos/libshim.so
+  FRAMEOS_ANDROID_DIR=/tmp FRAMEOS_CONFIG=/boot/frame.json …
+  /opt/frameos/frameos
+```
+
+- `PROOT_LOADER`, `LD_LIBRARY_PATH` and `PROOT_TMP_DIR` point into the app's
+  files; `PROOT_NO_SECCOMP=1` is required: proot's ptrace accelerator hits an
+  assertion (`IS_IN_SYSENTER`) on this 3.10 kernel and dies mid-run.
+- The runtime is the app's own child, so nothing else may start one: the
+  watchdog is a `Process` (`exitValue` while running), its RSS comes from
+  `/proc/<pid>/statm`, and a wedged render loop is caught by its log going
+  silent (the shell-free `ProcessBuilder` redirects it to `files/frameos.log`,
+  capped at 4 MB).
+- `chroot` and the app's storage both need no privileges here, and the frame
+  fd needs no path: the two processes share only the ashmem region.
+- Cost on a Cortex-A7: proot added ~16% CPU while rendering at ~10 fps; the
+  runtime's own render was unchanged.
+
 ### The panel's own settings
 
-A four-finger tap — four fingers down, still, all up within 1.5 s — opens a
-settings sheet over the picture; the same gesture closes it, and so does
-Done. Once the fourth finger lands the app sends the runtime a cancel and
-eats the rest of the gesture, so a scene never acts on a hand meant for the
-panel. On a first start (no saved rotation) the sheet comes up on its own, so
+A one-finger hold of ~0.9 s in the top-left corner (`ADMIN_CORNER = 140` px)
+opens a settings sheet over the picture; the same hold closes it, and so does
+Done. The upstream four-finger tap does not work on the DPF103's `gslX680`:
+the panel sees three fingers, and after any multi-finger gesture the controller
+stops reporting until a reboot. Once the hold opens the sheet the app sends the
+runtime a cancel, so a scene never acts on a hand meant for the panel. On a first start (no saved rotation) the sheet comes up on its own, so
 the way the frame hangs is chosen before a picture is there.
 
 The sheet holds what only the Android side knows: orientation (Auto, the
@@ -206,10 +241,11 @@ change scenes from the screen:
 
 ## Known limits
 
-- The app's frame directory is a constant (`/data/local/tmp/rootfs/ao`) in the
-  prototype; a product build uses the app's own storage, where an app and the
-  runtime share a uid (proot), and the abstract socket needs no privileges
-  either way.
+- The runtime's rootfs has to be provisioned once (`files/rootfs`: a Debian
+  armhf tree with `opt/frameos` and its `libshim.so`); the app only extracts
+  proot's own pieces from its assets. `frame.bin` under
+  `$FRAMEOS_ANDROID_DIR` is still the fallback when no region is handed over
+  (the emulator stand).
 - The frame API save (`POST /api/frames/<id>`) needs the admin session until a
   driver-origin path exists; the app keeps it and re-logs in on a 401. The
   runtime writes `frame.json` atomically as root: the app is not allowed to
