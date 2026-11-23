@@ -71,9 +71,9 @@ public class MainActivity extends Activity {
     // inherited fd is impossible, since Android closes every fd but 0/1/2 when
     // it spawns a process.
     private static final String SHM_SOCKET = "frameos-shm";
-    // The runtime's own output, capped: the frame has 1 GB of RAM and this
-    // file is the one thing the app writes to the flash besides its state.
-    private static final long LOG_MAX_BYTES = 4L * 1024 * 1024;
+    // The runtime logs into logcat: a ring buffer in RAM that rotates itself.
+    // A file would live on the flash, and a tmpfs needs root.
+    private static final String RUNTIME_TAG = "FrameOS";
 
     static {
         try {
@@ -150,6 +150,7 @@ public class MainActivity extends Activity {
     private static final long STALL_MS = 180000;
     private long lastLogSize = -1;
     private long lastLogChangeMs;
+    private volatile long runtimeBytes;   // what the runtime has said so far
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -242,8 +243,9 @@ public class MainActivity extends Activity {
                 // proot's ptrace accelerator trips on this kernel (3.10):
                 pb.environment().put("PROOT_NO_SECCOMP", "1");
                 pb.redirectErrorStream(true);
-                pb.redirectOutput(ProcessBuilder.Redirect.appendTo(runtimeLog()));
-                runtime = pb.start();
+                Process started = pb.start();
+                runtime = started;
+                new Thread(() -> pumpRuntime(started), "frame-log").start();
                 Log.i(TAG, "runtime pid " + runtimePid() + ", fd " + frameFd);
             } catch (Exception e) {
                 Log.e(TAG, "runtime start failed: " + e);
@@ -253,8 +255,21 @@ public class MainActivity extends Activity {
         }, "frame-runtime").start();
     }
 
-    private File runtimeLog() {
-        return new File(getFilesDir(), "frameos.log");
+    /** Drains the runtime's output into logcat, counting it for the watchdog. */
+    private void pumpRuntime(Process p) {
+        long bytes = 0;
+        runtimeBytes = 0;
+        try (BufferedReader in = new BufferedReader(
+                new InputStreamReader(p.getInputStream()), 8192)) {
+            String line;
+            while ((line = in.readLine()) != null) {
+                bytes += line.length() + 1;
+                runtimeBytes = bytes;
+                Log.i(RUNTIME_TAG, line.length() > 2000 ? line.substring(0, 2000) : line);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "runtime output: " + e);
+        }
     }
 
     private boolean runtimeAlive() {
@@ -324,8 +339,8 @@ public class MainActivity extends Activity {
 
     /**
      * Keeps the runtime alive: a runtime that quits on its own `restart` event
-     * is simply started again, and a wedged one is caught by silence (the log
-     * stops growing; every render cycle writes there) or by memory growth on a
+     * is simply started again, and a wedged one is caught by silence (its
+     * output stops; every render cycle writes a line) or by memory growth on a
      * 1 GB frame with no swap.
      */
     private void watchRuntime() {
@@ -339,18 +354,8 @@ public class MainActivity extends Activity {
                 startRuntime();
                 continue;
             }
-            long size = runtimeLog().length();
-            if (size > LOG_MAX_BYTES) {
-                // Truncate in place: the runtime appends, so it keeps writing at
-                // the new end.
-                try (java.io.FileOutputStream out = new java.io.FileOutputStream(runtimeLog(), false)) {
-                    // an empty write: the file keeps its inode for the child
-                } catch (Exception e) {
-                    Log.w(TAG, "log truncate: " + e);
-                }
-                size = 0;
-            }
             long nowMs = System.currentTimeMillis();
+            long size = runtimeBytes;
             if (size != lastLogSize) {
                 lastLogSize = size;
                 lastLogChangeMs = nowMs;

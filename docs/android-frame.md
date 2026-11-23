@@ -157,9 +157,11 @@ proot -r <files>/rootfs -b /dev -b /proc -b /sys -w / /usr/bin/env
   assertion (`IS_IN_SYSENTER`) on this 3.10 kernel and dies mid-run.
 - The runtime is the app's own child, so nothing else may start one: the
   watchdog is a `Process` (`exitValue` while running), its RSS comes from
-  `/proc/<pid>/statm`, and a wedged render loop is caught by its log going
-  silent (the shell-free `ProcessBuilder` redirects it to `files/frameos.log`,
-  capped at 4 MB).
+  `/proc/<pid>/statm`, and a wedged render loop is caught by its output going
+  silent. That output is **logcat**, tag `FrameOS`: a ring buffer in RAM that
+  rotates itself, because a log file would sit on the flash and a tmpfs needs
+  the root this variant does not have. The app drains the child's stdout, logs
+  it and counts the bytes for the watchdog.
 - `chroot` and the app's storage both need no privileges here, and the frame
   fd needs no path: the two processes share only the ashmem region.
 - Cost on a Cortex-A7: proot added ~16% CPU while rendering at ~10 fps; the
