@@ -1,6 +1,8 @@
 package net.frameos.frameview;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -9,11 +11,14 @@ import android.graphics.Rect;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.OrientationEventListener;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -84,12 +89,52 @@ public class MainActivity extends Activity {
     private static final String ADMIN_USER = "admin";
     private static final String ADMIN_PASS = "frameos";
 
+    // The panel's own settings (Panel.java). `rotate` is the one value that
+    // must also reach the runtime: the scene is rendered at the turned size.
+    private static final int AUTO = -1;
+    private static final int UNSET = -2;
+    private static final int ADMIN_FINGERS = 4;
+    private SharedPreferences prefs;
+    private int storedRotate = AUTO;
+    private Panel panel;
+    private volatile int lastFps;
+    private volatile long lastFrameMs;
+
+    // The four-finger tap: the peak finger count of the gesture running now,
+    // and whether it already belongs to the panel (its touches are eaten).
+    private boolean claimed;
+    private boolean tapValid;
+    private long tapStartedMs;
+    private int tapPeak;
+    private float tapDownX, tapDownY;
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        prefs = getSharedPreferences("frameview", MODE_PRIVATE);
+        storedRotate = prefs.getInt("rotate", UNSET);
+        boolean firstRun = storedRotate == UNSET;
+        if (firstRun) {
+            // First start: the panel comes up once, so how the frame hangs is
+            // chosen before a picture is on it. It is the panel's other job.
+            storedRotate = AUTO;
+            prefs.edit().putInt("rotate", AUTO).apply();
+        }
         view = new Frame(this);
-        setContentView(view);
-        view.setSystemUiVisibility(immersiveFlags());
+        panel = new Panel(this);
+        panel.setVisibility(View.GONE);
+        FrameLayout root = new FrameLayout(this) {
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                return adminGesture(event) || super.dispatchTouchEvent(event);
+            }
+        };
+        FrameLayout.LayoutParams fill = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        root.addView(view, fill);
+        root.addView(panel, new FrameLayout.LayoutParams(fill));
+        setContentView(root);
+        root.setSystemUiVisibility(immersiveFlags());
+        applyBrightness(prefs.getFloat("brightness", 0.8f));
+        applyKeepOn(prefs.getBoolean("keepOn", true));
         ensureInput();
         new Thread(this::readLoop, "frame-read").start();
         orientation = new OrientationEventListener(this) {
@@ -99,13 +144,22 @@ public class MainActivity extends Activity {
             }
         };
         if (!orientation.canDetectOrientation()) {
-            Log.w(TAG, "no orientation sensor: the frame stays at rotate " + requestedRotate);
+            Log.w(TAG, "no orientation sensor: the frame stays at rotate " + storedRotate);
         }
+        if (storedRotate >= 0) {
+            // A fixed angle is the truth from the first moment: no sensor, and
+            // no wait for one to settle. The save retries until the runtime is up.
+            deviceRotate = storedRotate;
+            requestRotate(storedRotate);
+        }
+        if (firstRun) showPanel();
     }
 
     @Override protected void onResume() {
         super.onResume();
-        if (orientation != null && orientation.canDetectOrientation()) orientation.enable();
+        if (orientation != null && storedRotate < 0 && orientation.canDetectOrientation()) {
+            orientation.enable();
+        }
     }
 
     @Override protected void onPause() {
@@ -182,6 +236,7 @@ public class MainActivity extends Activity {
                     slotRotate[target] = rot;
                 }
                 seen = slotSeq;
+                lastFrameMs = System.currentTimeMillis();
                 view.postInvalidateOnAnimation();
                 frames++;
             } catch (Exception e) {
@@ -193,6 +248,7 @@ public class MainActivity extends Activity {
             if (now - lastReport >= 1000) {
                 Log.i(TAG, "fps=" + frames + " touch=" + (out != null)
                         + " rotate=" + rotate + " device=" + deviceRotate);
+                lastFps = frames;
                 frames = 0;
                 lastReport = now;
             }
@@ -235,6 +291,9 @@ public class MainActivity extends Activity {
             width = map.getInt(4);
             height = map.getInt(8);
             Log.i(TAG, "frame.bin " + width + "x" + height);
+            // The runtime is up (it wrote the file): a fixed angle the first
+            // save could not deliver yet is sent now, not left to the backoff.
+            if (storedRotate >= 0 && requestedRotate != storedRotate) requestRotate(storedRotate);
             synchronized (lock) {
                 for (int i = 0; i < SLOTS; i++) {
                     if (slots[i] == null || slots[i].getWidth() != width
@@ -413,8 +472,162 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** The frame is the home screen: Back does nothing, it does not close it. */
-    @Override public void onBackPressed() { }
+    /**
+     * Four fingers, still, all up within 1.5 s: the panel. Read before any
+     * child sees the event, so the same rule opens and closes it and the
+     * picture never gets a gesture meant for the panel. Once the fourth
+     * finger lands the gesture is eaten whole (the scene gets `c`, a cancel),
+     * and the panel comes up on the release, so a resting palm does nothing.
+     *
+     * @return true while this gesture belongs to the panel.
+     */
+    private boolean adminGesture(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            claimed = false;
+            tapValid = true;
+            tapPeak = event.getPointerCount();
+            tapStartedMs = event.getEventTime();
+            tapDownX = event.getX();
+            tapDownY = event.getY();
+            return false;
+        }
+        if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            tapPeak = Math.max(tapPeak, event.getPointerCount());
+            if (tapPeak >= ADMIN_FINGERS && !claimed) {
+                claimed = true;
+                sendTouch('c', event.getX(), event.getY());
+            }
+            return claimed;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            float slop = 40 * getResources().getDisplayMetrics().density;
+            float dx = event.getX() - tapDownX, dy = event.getY() - tapDownY;
+            if (dx * dx + dy * dy > slop * slop) tapValid = false;
+            return claimed;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            boolean wasClaimed = claimed;
+            claimed = false;
+            if (wasClaimed && tapValid && action == MotionEvent.ACTION_UP
+                    && event.getEventTime() - tapStartedMs <= 1500) {
+                togglePanel();
+            }
+            return wasClaimed;
+        }
+        return claimed;
+    }
+
+    // ------------------------------------------------------------- the panel
+
+    void togglePanel() {
+        if (panel.getVisibility() == View.VISIBLE) hidePanel(); else showPanel();
+    }
+
+    void showPanel() {
+        panel.refresh();
+        panel.setVisibility(View.VISIBLE);
+    }
+
+    void hidePanel() {
+        panel.setVisibility(View.GONE);
+    }
+
+    int storedRotation() { return storedRotate; }
+
+    float brightness() { return prefs.getFloat("brightness", 0.8f); }
+
+    boolean keepOn() { return prefs.getBoolean("keepOn", true); }
+
+    void setOrientation(int deg) {
+        storedRotate = deg;
+        prefs.edit().putInt("rotate", deg).apply();
+        if (deg >= 0) {
+            if (orientation != null) orientation.disable();
+            deviceRotate = deg;
+            requestRotate(deg);
+        } else if (orientation != null && orientation.canDetectOrientation()) {
+            orientation.enable();
+        }
+        panel.refresh();
+    }
+
+    void setBrightness(float value) {
+        float level = Math.max(0.05f, Math.min(1f, value));
+        prefs.edit().putFloat("brightness", level).apply();
+        applyBrightness(level);
+    }
+
+    void setKeepOn(boolean on) {
+        prefs.edit().putBoolean("keepOn", on).apply();
+        applyKeepOn(on);
+        panel.refresh();
+    }
+
+    private void applyBrightness(float value) {
+        WindowManager.LayoutParams attributes = getWindow().getAttributes();
+        attributes.screenBrightness = value;
+        getWindow().setAttributes(attributes);
+    }
+
+    private void applyKeepOn(boolean on) {
+        if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
+    String diagnostics() {
+        long age = lastFrameMs == 0 ? -1 : System.currentTimeMillis() - lastFrameMs;
+        String fresh = age < 0 ? "no frame yet"
+                : "frame " + (age < 2000 ? age + " ms" : (age / 1000) + " s") + " ago";
+        return "scene " + width + "x" + height + ", rotate " + rotate + "\n"
+                + lastFps + " fps, input " + (out != null ? "connected" : "not connected") + "\n"
+                + fresh;
+    }
+
+    void redraw() {
+        runtimeAction("/reload", "Redraw");
+    }
+
+    void restartRuntime() {
+        runtimeAction("/restart", "Restart FrameOS");
+    }
+
+    /** A frame API verb, answered with a toast: the panel stays usable either way. */
+    private void runtimeAction(String path, String what) {
+        new Thread(() -> {
+            String note;
+            try {
+                int code = postFrame(path, "{}");
+                note = code == 200 ? what + ": ok" : what + " refused: http " + code;
+            } catch (Exception e) {
+                note = what + " failed: " + e;
+            }
+            final String message = note;
+            runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_SHORT).show());
+        }, "frame-action").start();
+    }
+
+    void openAndroidSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_SETTINGS));
+        } catch (Exception e) {
+            Log.w(TAG, "android settings: " + e);
+        }
+    }
+
+    /** The frame is the home screen: this is the way out of it. */
+    void leaveFrame() {
+        try {
+            startActivity(new Intent(Settings.ACTION_HOME_SETTINGS));
+        } catch (Exception e) {
+            Log.w(TAG, "home settings: " + e);
+        }
+    }
+
+    /** The frame is the home screen: Back hides the panel and does nothing else. */
+    @Override public void onBackPressed() {
+        if (panel != null && panel.getVisibility() == View.VISIBLE) hidePanel();
+    }
 
     // --------------------------------------------------------- the rotation
 
@@ -476,20 +689,9 @@ public class MainActivity extends Activity {
     }
 
     private boolean saveRotate(int deg) {
+        reloadStartedMs = System.currentTimeMillis();
         try {
-            String cookie = sessionCookie;
-            if (cookie == null) {
-                cookie = adminLogin();
-                if (cookie == null) return false;
-                sessionCookie = cookie;
-            }
-            String id = frameId(cookie);
-            if (id == null) return false;
-            reloadStartedMs = System.currentTimeMillis();
-            int code = post("http://127.0.0.1:8787/api/frames/"
-                            + URLEncoder.encode(id, "UTF-8").replace("+", "%20"),
-                    "{\"rotate\":" + deg + "}", cookie);
-            if (code == 401) sessionCookie = null;
+            int code = postFrame("", "{\"rotate\":" + deg + "}");
             if (code == 200) {
                 lastRotateMs = System.currentTimeMillis();
                 Log.i(TAG, "rotate " + deg + ": http 200");
@@ -503,6 +705,26 @@ public class MainActivity extends Activity {
             Log.w(TAG, "rotate failed: " + e);
             return false;
         }
+    }
+
+    /**
+     * A POST to the runtime's frame API for the frame it reports. 0 when the
+     * admin login itself failed, which is what a runtime still starting looks
+     * like: the caller has its own retry.
+     */
+    private int postFrame(String suffix, String body) throws Exception {
+        String cookie = sessionCookie;
+        if (cookie == null) {
+            cookie = adminLogin();
+            if (cookie == null) return 0;
+            sessionCookie = cookie;
+        }
+        String id = frameId(cookie);
+        if (id == null) return 0;
+        int code = post("http://127.0.0.1:8787/api/frames/"
+                + URLEncoder.encode(id, "UTF-8").replace("+", "%20") + suffix, body, cookie);
+        if (code == 401) sessionCookie = null;
+        return code;
     }
 
     /** The runtime's one frame; its id names the save route. */

@@ -8,6 +8,10 @@ No WebView, no libraries, one Activity.
   3-slot bitmap pipeline, `View` painter that turns the picture by the frame's
   `rotate`, touch → socket, Home-screen behaviour, and an orientation listener
   that saves the device's physical angle through the runtime's frame API.
+- `src/net/frameos/frameview/Panel.java` — the panel's own settings over the
+  picture: orientation (auto or a fixed turn), brightness, keep-awake, status,
+  redraw / restart the runtime, Android settings, leave the frame. Four
+  fingers on the glass open and close it; a first start opens it once.
 - `AndroidManifest.xml` — `HOME` + `LAUNCHER`, `singleTask`, locked to the
   panel's natural orientation, `configChanges` for every configuration that
   must not recreate the activity.

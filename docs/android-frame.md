@@ -116,9 +116,31 @@ already a panel pixel. The app sends it as is, and the runtime's
 
 The app's `requestedRotate` is written before the save and cleared on failure;
 a failed save (the runtime may still be starting) is retried with a backoff
-from 3 s up to 60 s while the physical angle stays put. `width`/`height` in
-`frame.json` stay the panel's, so the driver's panel hint is true for the life
-of the process and the runtime never falls back to an RGBA canvas.
+from 3 s up to 60 s while the physical angle stays put, and again once
+`frame.bin` appears (the fixed angle's first save usually beats the runtime).
+`width`/`height` in `frame.json` stay the panel's, so the driver's panel hint is
+true for the life of the process and the runtime never falls back to an RGBA
+canvas.
+
+### The panel's own settings
+
+A four-finger tap — four fingers down, still, all up within 1.5 s — opens a
+settings sheet over the picture; the same gesture closes it, and so does
+Done. Once the fourth finger lands the app sends the runtime a cancel and
+eats the rest of the gesture, so a scene never acts on a hand meant for the
+panel. On a first start (no saved rotation) the sheet comes up on its own, so
+the way the frame hangs is chosen before a picture is there.
+
+The sheet holds what only the Android side knows: orientation (Auto, the
+accelerometer as before, or a fixed `rotate` for a frame hung on its side),
+brightness and keep-awake, a status line (scene size, rotate, fps, input, age
+of the last frame), Redraw and Restart FrameOS through the runtime's frame
+API on localhost, Android settings, and Leave the frame (Settings > Home:
+the app is the home screen, so this is the way out). It is all kept in the
+app's `SharedPreferences`; a fixed rotation is also saved as frame.json's
+`rotate`, because the runtime renders the scene at the turned size. The app
+is the only writer of `rotate` on Android: the runtime's frame page is not
+reachable here, and its value would fight the chosen angle.
 
 ## On a control plane
 
@@ -185,6 +207,11 @@ change scenes from the screen:
   create a file in the boot directory under SELinux.
 - The admin password is a constant in the prototype app; a product build
   generates it and shows it to the owner.
+- The panel's settings live in the app, not in the runtime: a fixed rotation
+  overrides what a control plane writes to `rotate` on the next start (Auto
+  leaves it alone), and Wi-Fi is Android's — the chroot has no
+  NetworkManager or wpa_supplicant, so the runtime's Wi-Fi page does nothing
+  here. The panel sheet links to Android's own settings instead.
 - The emulator (run it with `-gpu host`) and Block Drop's 0.03 s interval give
   about 32 fps in the app; the driver's copy is 0.1–1 ms. Before the panel
   hint was reported from `render` (where the host polls it), the runtime fell

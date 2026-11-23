@@ -18,7 +18,7 @@ ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
 rm -rf out && mkdir -p out/classes
 "$BT/aapt2" link -o out/app-unsigned.apk -I "$JAR" --manifest AndroidManifest.xml \
   --min-sdk-version 21 --target-sdk-version 24
-javac --release 8 -classpath "$JAR" -d out/classes src/net/frameos/frameview/MainActivity.java
+javac --release 8 -classpath "$JAR" -d out/classes src/net/frameos/frameview/*.java
 "$BT/d8" --lib "$JAR" --min-api 21 --output out out/classes/net/frameos/frameview/*.class
 cd out
 zip -q app-unsigned.apk classes.dex
