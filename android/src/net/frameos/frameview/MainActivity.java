@@ -10,6 +10,7 @@ import android.graphics.Paint;
 import android.graphics.Rect;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.util.Log;
@@ -23,9 +24,11 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.net.URLEncoder;
@@ -59,6 +62,37 @@ public class MainActivity extends Activity {
     private static final int HEADER_WORDS = 8;
     private static final int SLOTS = 3;
     private static final String SOCKET_NAME = "frameos-input";
+    // The runtime lives in a chroot under this rootfs. Everything it needs to
+    // come up is here, in the app: no scripts on the device.
+    // Inside `ao`: that directory is a tmpfs, so the log is RAM as well.
+    // Capped by the watchdog: an unbounded log would fill the tmpfs and leave
+    // no room for frame.bin on the next start.
+    private static final String RUNTIME_LOG = "/data/local/tmp/rootfs/ao/chroot.log";
+    private static final long LOG_MAX_BYTES = 4L * 1024 * 1024;
+    private static final String RUNTIME_CMD =
+            "mount -t proc proc /data/local/tmp/rootfs/proc 2>/dev/null; "
+            + "mount -o bind /dev /data/local/tmp/rootfs/dev 2>/dev/null; "
+            + "mount -t sysfs sys /data/local/tmp/rootfs/sys 2>/dev/null; "
+            + "mkdir -p /data/local/tmp/rootfs/ao; ";
+    // frame.bin is shared memory, not storage: tmpfs keeps the page cache
+    // writeback off the flash, and the label is what lets this app
+    // (untrusted_app) keep mapping it. Only where `su -mns` works: a mount in
+    // a namespace this app cannot see would hide the picture, not save it.
+    private static final String TMPFS_MOUNT =
+            "mount -t tmpfs -o size=16m,context=u:object_r:shell_data_file:s0 "
+            + "tmpfs /data/local/tmp/rootfs/ao 2>/dev/null; ";
+    private static final String RUNTIME_CMD_REST =
+            "chmod 777 /data/local/tmp/rootfs/ao; "
+            + "chmod 666 /data/local/tmp/rootfs/ao/frame.bin 2>/dev/null; "
+            + "chmod 666 /data/local/tmp/rootfs/boot/frame.json 2>/dev/null; "
+            + "chroot /data/local/tmp/rootfs /usr/bin/env "
+            + "LD_PRELOAD=/opt/frameos/libshim.so FRAMEOS_ANDROID_DIR=/ao "
+            + "FRAMEOS_CONFIG=/boot/frame.json FRAMEOS_SCENES_JSON=/boot/scenes.json "
+            + "PATH=/usr/bin:/bin sh -c 'cd /opt/frameos && exec ./frameos'"
+            // The redirect is on the chroot command, not on the whole shell:
+            // the log is created after the tmpfs is mounted, or its pages would
+            // land on the eMMC under the mount.
+            + " >> " + RUNTIME_LOG + " 2>&1";
 
     private final Object lock = new Object();
     private final Bitmap[] slots = new Bitmap[SLOTS];
@@ -93,7 +127,11 @@ public class MainActivity extends Activity {
     // must also reach the runtime: the scene is rendered at the turned size.
     private static final int AUTO = -1;
     private static final int UNSET = -2;
-    private static final int ADMIN_FINGERS = 4;
+    // This panel's controller (gslX680) stops reporting after multi-finger
+    // gestures (upstream's four-finger tap also never fires: it sees three),
+    // so the panel opens on a one-finger hold in the top-left corner.
+    private static final int ADMIN_CORNER = 140;      // px on either axis
+    private static final long ADMIN_HOLD_MS = 900;
     private SharedPreferences prefs;
     private int storedRotate = AUTO;
     private Panel panel;
@@ -102,11 +140,18 @@ public class MainActivity extends Activity {
 
     // The four-finger tap: the peak finger count of the gesture running now,
     // and whether it already belongs to the panel (its touches are eaten).
-    private boolean claimed;
-    private boolean tapValid;
-    private long tapStartedMs;
-    private int tapPeak;
-    private float tapDownX, tapDownY;
+    private Runnable holdTask;
+    private float holdX, holdY;
+    // chroot takes seconds to show up in pidof, and both the app start and the
+    // watchdog can look at an empty pidof meanwhile. While a start is pending
+    // nothing else may start.
+    private volatile boolean startPending;
+    // A wedged render loop keeps the process and its memory, and stops writing
+    // to chroot.log. Every cycle writes there, and even a scene sleeping an
+    // hour writes its line before the sleep, so silence is the signal.
+    private static final long STALL_MS = 180000;
+    private long lastLogSize = -1;
+    private long lastLogChangeMs;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -136,6 +181,8 @@ public class MainActivity extends Activity {
         applyBrightness(prefs.getFloat("brightness", 0.8f));
         applyKeepOn(prefs.getBoolean("keepOn", true));
         ensureInput();
+        startRuntime();
+        new Thread(this::watchRuntime, "frame-watchdog").start();
         new Thread(this::readLoop, "frame-read").start();
         orientation = new OrientationEventListener(this) {
             @Override public void onOrientationChanged(int degrees) {
@@ -153,6 +200,158 @@ public class MainActivity extends Activity {
             requestRotate(storedRotate);
         }
         if (firstRun) showPanel();
+    }
+
+    /**
+     * Whether this `su` knows `-mns` (SuperSU's "enter this pid's mount
+     * namespace"). Probed once: on a ROM where it does not exist every root
+     * command falls back to the plain form and no tmpfs is mounted at all.
+     */
+    private static Boolean suMountNs;
+
+    private static boolean suHasMountNs() {
+        if (suMountNs == null) {
+            try {
+                Process p = Runtime.getRuntime().exec(new String[]{"su", "-mns",
+                        String.valueOf(android.os.Process.myPid()), "-c", "true"});
+                p.waitFor();
+                suMountNs = p.exitValue() == 0;
+            } catch (Exception e) {
+                suMountNs = false;
+            }
+        }
+        return suMountNs;
+    }
+
+    /** Runs a command as root and returns its stdout ("" when it cannot run). */
+    private String runSu(String command) {
+        try {
+            // `-mns`: this ROM gives every process its own mount namespace
+            // (SuperSU), so a mount made by a plain `su` shell is invisible to
+            // this app — frame.bin's tmpfs has to live in this process's
+            // namespace, where both the app and the runtime can see it. AOSP's
+            // `su` has no such flag (and no per-process namespaces), and there
+            // the plain form is right.
+            Process p = Runtime.getRuntime().exec(suHasMountNs()
+                    ? new String[]{"su", "-mns", String.valueOf(android.os.Process.myPid()),
+                                   "-c", command}
+                    : new String[]{"su", "-c", command});
+            StringBuilder out = new StringBuilder();
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = in.readLine()) != null) out.append(line).append('\n');
+            }
+            p.waitFor();
+            return out.toString();
+        } catch (Exception e) {
+            Log.w(TAG, "su failed: " + e);
+            return "";
+        }
+    }
+
+    private String runtimePid() {
+        return runSu("pidof frameos").trim();
+    }
+
+    private static String quote(String s) {
+        return "'" + s.replace("'", "'\\''") + "'";
+    }
+
+    /**
+     * Starts the runtime unless it is already up. Detached (setsid), so it is
+     * not a child of this app: the app is the panel, the runtime is the frame,
+     * and both outlive each other's restarts.
+     */
+    private void startRuntime() {
+        synchronized (lock) {
+            if (startPending) return;
+            startPending = true;
+        }
+        new Thread(() -> {
+            try {
+                if (!runtimePid().isEmpty()) {
+                    // A runtime a previous app process started lives in that
+                    // process's mount namespace, with its own tmpfs: this one
+                    // would map an empty directory and never see a frame.
+                    Log.i(TAG, "runtime from an earlier app process, restarting it");
+                    stopRuntime();
+                }
+                if (!runtimePid().isEmpty()) return;
+                runSu("setsid sh -c " + quote(RUNTIME_CMD
+                        + (suHasMountNs() ? TMPFS_MOUNT : "") + RUNTIME_CMD_REST)
+                        + " < /dev/null > /dev/null 2>&1 &");
+                // Stay "pending" until the process shows up, up to a minute:
+                // that is what keeps a second start from racing this one.
+                for (int i = 0; i < 60 && running; i++) {
+                    if (!runtimePid().isEmpty()) break;
+                    sleep(1000);
+                }
+            } finally {
+                synchronized (lock) { startPending = false; }
+            }
+        }, "frame-runtime").start();
+    }
+
+    private void stopRuntime() {
+        runSu("killall frameos 2>/dev/null; sleep 1; killall -9 frameos 2>/dev/null");
+    }
+
+    /**
+     * Keeps the runtime alive: the released image relies on systemd's
+     * Restart=always (the runtime quits on its own `restart` event) and
+     * WatchdogSec (a wedged render loop). In chroot this loop is both. A
+     * wedged runtime shows up as memory growth: 1 GB of RAM, no swap headroom.
+     */
+    private void watchRuntime() {
+        int high = 0;
+        while (running) {
+            sleep(15000);
+            if (!running) return;
+            String pid = runtimePid();
+            if (pid.contains(" ")) {
+                // Two runtimes write the same frame.bin and both burn a core:
+                // keep none of them, the next pass starts one.
+                Log.w(TAG, "duplicate runtimes " + pid + ", restarting one");
+                stopRuntime();
+                high = 0;
+                startRuntime();
+                continue;
+            }
+            if (pid.isEmpty()) {
+                high = 0;
+                lastLogChangeMs = System.currentTimeMillis();
+                startRuntime();
+                continue;
+            }
+            long size = new File(RUNTIME_LOG).length();
+            if (size > LOG_MAX_BYTES) {
+                // Truncate in place: the runtime appends (>>), so it keeps
+                // writing at the new end and the tmpfs keeps its headroom.
+                runSu(": > " + RUNTIME_LOG);
+                size = 0;
+            }
+            long nowMs = System.currentTimeMillis();
+            if (size != lastLogSize) {
+                lastLogSize = size;
+                lastLogChangeMs = nowMs;
+            } else if (nowMs - lastLogChangeMs > STALL_MS) {
+                Log.w(TAG, "runtime silent for " + (nowMs - lastLogChangeMs) / 1000 + " s, restarting");
+                stopRuntime();
+                high = 0;
+                lastLogChangeMs = nowMs;
+                startRuntime();
+                continue;
+            }
+            String pages = runSu("cut -d' ' -f2 /proc/" + pid + "/statm 2>/dev/null").trim();
+            long kb = pages.matches("\\d+") ? Long.parseLong(pages) * 4 : 0;
+            high = kb > 420000 ? high + 1 : 0;
+            if (high >= 2) {
+                Log.w(TAG, "runtime wedged at " + kb + " KB, restarting");
+                stopRuntime();
+                high = 0;
+                startRuntime();
+            }
+        }
     }
 
     @Override protected void onResume() {
@@ -418,13 +617,23 @@ public class MainActivity extends Activity {
         // the runtime would have to be allowed to connect to. A quick restart
         // can find the name still taken by the previous instance, so binding is
         // retried rather than given up on.
+        // LocalServerSocket leaks its socket when the bind fails (a restart can
+        // find the abstract name still taken), and this loop retried every
+        // 500 ms until the app hit EMFILE and stopped drawing. Bind a
+        // LocalSocket we own, close it on failure, and back off.
+        long backoff = 500;
         while (running && server == null) {
+            LocalSocket bound = new LocalSocket();
             try {
-                server = new LocalServerSocket(SOCKET_NAME);
+                bound.bind(new LocalSocketAddress(SOCKET_NAME,
+                        LocalSocketAddress.Namespace.ABSTRACT));
+                server = new LocalServerSocket(bound.getFileDescriptor());
                 Log.i(TAG, "input listening on @" + SOCKET_NAME);
             } catch (Exception e) {
-                Log.w(TAG, "input listen failed: " + e + ", retrying");
-                sleep(500);
+                try { bound.close(); } catch (Exception ignored) { }
+                Log.w(TAG, "input listen failed: " + e + ", retrying in " + backoff + " ms");
+                sleep(backoff);
+                backoff = Math.min(backoff * 2, 10000);
             }
         }
         if (server == null) return;
@@ -473,49 +682,44 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Four fingers, still, all up within 1.5 s: the panel. Read before any
-     * child sees the event, so the same rule opens and closes it and the
-     * picture never gets a gesture meant for the panel. Once the fourth
-     * finger lands the gesture is eaten whole (the scene gets `c`, a cancel),
-     * and the panel comes up on the release, so a resting palm does nothing.
-     *
-     * @return true while this gesture belongs to the panel.
+     * A finger held still in the top-left corner for a moment: the panel. Read
+     * before any child sees the event, so the same hold opens and closes it and
+     * the picture never gets a tap meant for the panel. Nothing is consumed:
+     * the touch still reaches the scene, and a hold over the panel's own rows
+     * lands on the buttons only if the hold outlasted them.
      */
     private boolean adminGesture(MotionEvent event) {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
-            claimed = false;
-            tapValid = true;
-            tapPeak = event.getPointerCount();
-            tapStartedMs = event.getEventTime();
-            tapDownX = event.getX();
-            tapDownY = event.getY();
+            cancelHold();
+            if (event.getPointerCount() != 1 || event.getX() >= ADMIN_CORNER
+                    || event.getY() >= ADMIN_CORNER) return false;
+            holdX = event.getX();
+            holdY = event.getY();
+            holdTask = this::togglePanel;
+            view.postDelayed(holdTask, ADMIN_HOLD_MS);
             return false;
         }
-        if (action == MotionEvent.ACTION_POINTER_DOWN) {
-            tapPeak = Math.max(tapPeak, event.getPointerCount());
-            if (tapPeak >= ADMIN_FINGERS && !claimed) {
-                claimed = true;
-                sendTouch('c', event.getX(), event.getY());
-            }
-            return claimed;
-        }
         if (action == MotionEvent.ACTION_MOVE) {
-            float slop = 40 * getResources().getDisplayMetrics().density;
-            float dx = event.getX() - tapDownX, dy = event.getY() - tapDownY;
-            if (dx * dx + dy * dy > slop * slop) tapValid = false;
-            return claimed;
-        }
-        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            boolean wasClaimed = claimed;
-            claimed = false;
-            if (wasClaimed && tapValid && action == MotionEvent.ACTION_UP
-                    && event.getEventTime() - tapStartedMs <= 1500) {
-                togglePanel();
+            if (holdTask != null) {
+                float slop = 40 * getResources().getDisplayMetrics().density;
+                float dx = event.getX() - holdX, dy = event.getY() - holdY;
+                if (dx * dx + dy * dy > slop * slop) cancelHold();
             }
-            return wasClaimed;
+            return false;
         }
-        return claimed;
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+                || action == MotionEvent.ACTION_POINTER_DOWN) {
+            cancelHold();
+        }
+        return false;
+    }
+
+    private void cancelHold() {
+        if (holdTask != null) {
+            view.removeCallbacks(holdTask);
+            holdTask = null;
+        }
     }
 
     // ------------------------------------------------------------- the panel
@@ -589,7 +793,19 @@ public class MainActivity extends Activity {
     }
 
     void restartRuntime() {
-        runtimeAction("/restart", "Restart FrameOS");
+        new Thread(() -> {
+            String note;
+            try {
+                int code = postFrame("/restart", "{}");
+                note = code == 200 ? "Restart FrameOS: ok" : "Restart FrameOS refused: http " + code;
+            } catch (Exception e) {
+                note = "Restart FrameOS failed: " + e;
+            }
+            for (int i = 0; i < 20 && !runtimePid().isEmpty(); i++) sleep(500);
+            startRuntime();
+            final String message = note;
+            runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_SHORT).show());
+        }, "frame-action").start();
     }
 
     /** A frame API verb, answered with a toast: the panel stays usable either way. */
@@ -807,6 +1023,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         running = false;
+        if (isFinishing()) stopRuntime();
         if (orientation != null) orientation.disable();
         try { if (out != null) out.close(); } catch (Exception ignored) { }
         try { if (server != null) server.close(); } catch (Exception ignored) { }

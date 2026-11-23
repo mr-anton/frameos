@@ -108,7 +108,11 @@ proc openFrameFile(d: Driver, width, height: int): bool =
     createDir(d.dir)
   except OSError:
     discard
-  d.fd = posix.open(frameFile(d).cstring, O_RDWR or O_CREAT, Mode(0o600))
+  d.fd = posix.open(frameFile(d).cstring, O_RDWR or O_CREAT, Mode(0o666))
+  # 0666 for real: the app maps it READ_ONLY as another uid, and the runtime's
+  # umask (077 under su) would leave a fresh 0666 create at 0600.
+  if d.fd >= 0:
+    discard fchmod(d.fd, Mode(0o666))
   if d.fd < 0:
     return false
   var existing: Stat

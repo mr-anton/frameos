@@ -41,6 +41,15 @@ shrinks: a shorter file under a live mapping is a `SIGBUS` in the app, so a
 panel can only grow. A rotation swaps width and height and needs no new file —
 a slot still fits.
 
+The file is shared memory, not storage: on the Android frame the app mounts a
+16 MB tmpfs (`context=u:object_r:shell_data_file:s0`) over the directory before
+it starts the runtime, so a frame never reaches the eMMC through the page
+cache. Every process on that ROM has its own mount namespace, so the mount and
+the runtime are both made with `su -mns <app pid>` — a plain `su` shell's mount
+is invisible to the app — and the driver creates the file `0666` (`fchmod`: the
+umask under `su` is 077). The runtime's log sits beside the rootfs
+(`/data/local/tmp/rootfs/chroot.log`), outside the tmpfs.
+
 The app owns the socket — an **abstract** one (`@frameos-input`), so there is no
 file and no SELinux file label the runtime would have to be allowed to connect
 to (a `shell_data_file` socket is refused to an Android app:
