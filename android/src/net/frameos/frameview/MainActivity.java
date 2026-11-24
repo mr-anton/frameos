@@ -734,7 +734,15 @@ public class MainActivity extends Activity {
             Log.i(TAG, "frame " + width + "x" + height + (frameMap != null ? " in ashmem" : " from frame.bin"));
             // The runtime is up (it wrote the file): a fixed angle the first
             // save could not deliver yet is sent now, not left to the backoff.
-            if (storedRotate >= 0 && requestedRotate != storedRotate) requestRotate(storedRotate);
+            // The picture's turn has to match how the frame hangs: a fixed
+            // angle from the panel, or the accelerometer in Auto. Checked when
+            // the picture first appears too, not only when the sensor moves —
+            // a restored or older frame.json can carry a different angle and
+            // the frame would simply sit on its side.
+            int wanted = storedRotate >= 0 ? storedRotate : deviceRotate;
+            if (wanted >= 0 && requestedRotate != wanted && map.getInt(24) != wanted) {
+                requestRotate(wanted);
+            }
             synchronized (lock) {
                 for (int i = 0; i < SLOTS; i++) {
                     if (slots[i] == null || slots[i].getWidth() != width
