@@ -222,9 +222,12 @@ final class Provision {
 
             File target = only == null ? safeChild(dest, name) : only.targetFor(name);
             if (type == '5') {
-                File dir = only == null ? target : safeChild(dest, name);
-                if (dir != null && !dir.isDirectory() && !dir.mkdirs()) {
-                    Log.w(TAG, "provision: mkdir " + dir);
+                // A tarball read for one file (`only`) leaves its other
+                // directories alone: the release ships a build tree that has no
+                // business inside the rootfs.
+                if (only == null && target != null && !target.isDirectory()
+                        && !target.mkdirs()) {
+                    Log.w(TAG, "provision: mkdir " + target);
                 }
                 skipPadding(in, size);
                 continue;
