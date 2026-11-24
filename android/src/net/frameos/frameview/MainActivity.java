@@ -391,6 +391,61 @@ public class MainActivity extends Activity {
             p.destroy();
             runtime = null;
         }
+        // destroy() reaches proot, our own child; the runtime is proot's child
+        // and survives it — a second one then draws into the same region and
+        // the picture shows both (seen 2026-11-24). Same uid: we may kill it.
+        killRuntimes();
+    }
+
+    /** Every process of ours whose path is the runtime, ours to kill or not. */
+    private void killRuntimes() {
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return;
+        for (File entry : entries) {
+            int pid;
+            try {
+                pid = Integer.parseInt(entry.getName());
+            } catch (NumberFormatException notAPid) {
+                continue;
+            }
+            if (pid == android.os.Process.myPid()) continue;
+            String command = readSmallFile(new File(entry, "cmdline"));
+            if (command == null || !command.contains("/frameos/frameos")) continue;
+            try {
+                Os.kill(pid, android.system.OsConstants.SIGKILL);
+                Log.w(TAG, "killed a stray runtime " + pid);
+            } catch (Exception e) {
+                Log.w(TAG, "kill " + pid + ": " + e);
+            }
+        }
+    }
+
+    private static String readSmallFile(File file) {
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buffer = new byte[4096];
+            int got = in.read(buffer);
+            if (got <= 0) return null;
+            return new String(buffer, 0, got).replace('\0', ' ').trim();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** How many runtimes of ours are alive right now. */
+    private int countRuntimes() {
+        int count = 0;
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return 0;
+        for (File entry : entries) {
+            try {
+                Integer.parseInt(entry.getName());
+            } catch (NumberFormatException notAPid) {
+                continue;
+            }
+            String command = readSmallFile(new File(entry, "cmdline"));
+            if (command != null && command.contains("/frameos/frameos")) count++;
+        }
+        return count;
     }
 
     /**
@@ -404,7 +459,10 @@ public class MainActivity extends Activity {
         while (running) {
             sleep(15000);
             if (!running) return;
-            if (!alive(runtime)) {
+            if (!alive(runtime) || countRuntimes() != 1) {
+                // A runtime proot outlived (or two of them) is not something to
+                // reason about: keep exactly one.
+                if (countRuntimes() > 1) Log.w(TAG, "more than one runtime, keeping one");
                 high = 0;
                 lastLogChangeMs = System.currentTimeMillis();
                 startRuntime();

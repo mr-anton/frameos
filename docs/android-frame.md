@@ -155,6 +155,13 @@ proot -r <files>/rootfs -b /dev -b /proc -b /sys -w / /usr/bin/env
 - `PROOT_LOADER`, `LD_LIBRARY_PATH` and `PROOT_TMP_DIR` point into the app's
   files; `PROOT_NO_SECCOMP=1` is required: proot's ptrace accelerator hits an
   assertion (`IS_IN_SYSENTER`) on this 3.10 kernel and dies mid-run.
+- **Exactly one runtime.** `Process.destroy()` reaches proot, our own child; the
+  runtime is proot's child and survives it, so a restart could leave an orphan
+  drawing into the same ashmem region — two pictures mixed on the panel (seen
+  2026-11-24). Before every start and in the watchdog the app scans `/proc` for
+  processes whose command line is `/opt/frameos/frameos` (same uid, so it may
+  signal them) and kills them; the watchdog also restarts when the count is not
+  one.
 - The runtime is the app's own child, so nothing else may start one: the
   watchdog is a `Process` (`exitValue` while running), its RSS comes from
   `/proc/<pid>/statm`, and a wedged render loop is caught by its output going
