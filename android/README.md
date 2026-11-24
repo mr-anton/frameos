@@ -15,9 +15,16 @@ No WebView, no libraries, one Activity.
 - `AndroidManifest.xml` — `HOME` + `LAUNCHER`, `singleTask`, locked to the
   panel's natural orientation, `configChanges` for every configuration that
   must not recreate the activity.
+- `src/net/frameos/frameview/Provision.java` — a new frame from nothing:
+  downloads a Linux userland (Ubuntu base armhf, gzip) and the FrameOS release
+  (GitHub, armv7), unpacks both with a tar reader of its own, drops this
+  frame's driver and the getrandom shim in, writes `boot/frame.json` (panel
+  size from the real display, device time zone) and `etc/resolv.conf`, all
+  inside `files/`. No root, no adb, and an uninstall takes it all.
 - `assets/bin/` — `proot` (Termux, armv7) with its `loader` and two bionic
-  libs: the app runs the runtime in the Debian rootfs under `files/rootfs` as
-  its own child, with no root. `jni/frameosshm.c` is the one native piece: the
+  libs; `assets/frameos/` — this frame's `frameBuffer.so` and `libshim.so`. The
+  app runs the runtime in the rootfs under `files/rootfs` as its own child,
+  with no root. `jni/frameosshm.c` is the one native piece: the
   frame's ashmem fd goes to the runtime in `SCM_RIGHTS`, because Android's
   process spawn inherits no fd but 0/1/2.
 - `build.sh` — builds and signs the APK with the SDK tools (no Gradle). The

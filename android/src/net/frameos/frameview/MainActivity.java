@@ -115,6 +115,10 @@ public class MainActivity extends Activity {
 
     private Frame view;
     private volatile OutputStream out;
+    // The bound socket behind `server`: LocalServerSocket borrows its fd and
+    // LocalSocket closes it when collected, which killed this app's input
+    // socket with EBADF once the local went out of scope.
+    private LocalSocket inputSocket;
     private LocalServerSocket server;
     private boolean served;
     private boolean drawnOnce;
@@ -153,6 +157,9 @@ public class MainActivity extends Activity {
     // nothing else may start.
     private volatile boolean startPending;
     private volatile Process runtime;
+    // What the frame is doing before its runtime exists: "" when there is one.
+    private volatile boolean provisioning;
+    private volatile String provisionStatus = "";
     private final BroadcastReceiver networkReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             syncNetwork();
@@ -228,7 +235,7 @@ public class MainActivity extends Activity {
      */
     private void startRuntime() {
         synchronized (lock) {
-            if (startPending) return;
+            if (startPending || provisioning) return;
             startPending = true;
         }
         new Thread(() -> {
@@ -236,9 +243,36 @@ public class MainActivity extends Activity {
                 stopRuntime();
                 File rootfs = new File(getFilesDir(), "rootfs");
                 File bin = new File(getFilesDir(), "bin");
-                if (!new File(rootfs, "opt/frameos/frameos").exists()) {
-                    Log.e(TAG, "no runtime in " + rootfs + ": provision it once (README)");
-                    return;
+                if (!Provision.ready(getFilesDir())) {
+                    // A new frame: the userland, the runtime and this frame's
+                    // driver arrive here, into the app's own storage. No root,
+                    // no adb, nothing left outside the app when it is removed.
+                    provisioning = true;
+                    try {
+                        Provision.run(getFilesDir(), getAssets(), stage -> {
+                            provisionStatus = stage;
+                            if (!stage.isEmpty()) Log.i(TAG, "provision: " + stage);
+                        });
+                        syncNetwork();   // a fresh rootfs has no resolv.conf
+                        provisionStatus = "";
+                    } catch (Exception e) {
+                        Log.e(TAG, "provision failed: " + e);
+                        provisionStatus = "failed: " + e;
+                        return;
+                    } finally {
+                        provisioning = false;
+                    }
+                }
+                // The runtime refuses to boot without it, and a frame that was
+                // never configured (or lost its file) still has to come up.
+                File config = new File(rootfs, "boot/frame.json");
+                if (!config.isFile()) {
+                    config.getParentFile().mkdirs();
+                    try (java.io.FileOutputStream out = new java.io.FileOutputStream(config)) {
+                        out.write(Provision.frameJson(panelWidth(), panelHeight(),
+                                java.util.TimeZone.getDefault().getID()).getBytes("UTF-8"));
+                    }
+                    Log.i(TAG, "frame.json: " + panelWidth() + "x" + panelHeight());
                 }
                 if (!extractTools(bin)) return;
                 ProcessBuilder pb = new ProcessBuilder(
@@ -845,6 +879,7 @@ public class MainActivity extends Activity {
             try {
                 bound.bind(new LocalSocketAddress(SOCKET_NAME,
                         LocalSocketAddress.Namespace.ABSTRACT));
+                inputSocket = bound;   // keeps the fd open for `server`
                 server = new LocalServerSocket(bound.getFileDescriptor());
                 Log.i(TAG, "input listening on @" + SOCKET_NAME);
             } catch (Exception e) {
@@ -865,6 +900,12 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 Log.w(TAG, "accept failed: " + e);
                 sleep(500);
+                // A listening socket that died never comes back on its own:
+                // rebuild it instead of spinning on a dead fd.
+                try { server.close(); } catch (Exception ignored) { }
+                server = null;
+                serveInput();
+                return;
             }
         }
     }
@@ -986,6 +1027,25 @@ public class MainActivity extends Activity {
         panel.refresh();
     }
 
+    /**
+     * The panel's own size, before any turn: what frame.json has to say. The
+     * real display, not the window — metrics leave out the status bar (752 of
+     * the 800 on a frame that shows one) and the scene would be a strip.
+     */
+    private int panelWidth() {
+        return Math.max(1, realSize().x);
+    }
+
+    private int panelHeight() {
+        return Math.max(1, realSize().y);
+    }
+
+    private android.graphics.Point realSize() {
+        android.graphics.Point size = new android.graphics.Point();
+        getWindowManager().getDefaultDisplay().getRealSize(size);
+        return size;
+    }
+
     private void applyBrightness(float value) {
         WindowManager.LayoutParams attributes = getWindow().getAttributes();
         attributes.screenBrightness = value;
@@ -1001,7 +1061,8 @@ public class MainActivity extends Activity {
         long age = lastFrameMs == 0 ? -1 : System.currentTimeMillis() - lastFrameMs;
         String fresh = age < 0 ? "no frame yet"
                 : "frame " + (age < 2000 ? age + " ms" : (age / 1000) + " s") + " ago";
-        return networkState() + "\n"
+        String provision = provisionStatus.isEmpty() ? "" : "provisioning " + provisionStatus + "\n";
+        return provision + networkState() + "\n"
                 + "scene " + width + "x" + height + ", rotate " + rotate + "\n"
                 + lastFps + " fps, input " + (out != null ? "connected" : "not connected") + "\n"
                 + fresh;

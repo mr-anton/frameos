@@ -177,6 +177,32 @@ proot -r <files>/rootfs -b /dev -b /proc -b /sys -w / /usr/bin/env
 - Cost on a Cortex-A7: proot added ~16% CPU while rendering at ~10 fps; the
   runtime's own render was unchanged.
 
+### A new frame, from an APK and a network
+
+Provisioning is the app's, in `android/src/net/frameos/frameview/Provision.java`:
+on first start, when `files/rootfs/opt/frameos/frameos` is missing, it
+
+1. downloads a minimal armhf userland (`ubuntu-base-…-armhf.tar.gz`, gzip — Java
+   cannot read the `.xz` Debian publishes) and unpacks it into `files/rootfs`
+   with its own tar reader (ustar/GNU/PAX names, symlinks, hardlinks, modes;
+   device nodes are skipped, proot brings this frame's `/dev`);
+2. downloads the FrameOS release for armv7 from GitHub and takes the one file
+   inside it (`…/frameos`) as `rootfs/opt/frameos/frameos`;
+3. copies this frame's driver (`assets/frameos/frameBuffer.so`) and the
+   getrandom shim (`libshim.so`) into the rootfs, proot and its libraries into
+   `files/bin`;
+4. writes `boot/frame.json` — panel size from `getRealSize` (the window metrics
+   leave the status bar out and gave a 1280×752 scene), the device's time zone,
+   `device: "framebuffer"` and the prototype admin pair — and the network files
+   of the section below.
+
+The downloads are kept in `files/download`, so a run interrupted after one of
+them does not fetch it again; a half-unpacked rootfs is removed and redone from
+the top. A frame with no scenes then shows the built-in `system/index` ("No
+scenes installed yet", its address to open) — that is the first-run state, not
+a failure. Everything lives under the app's storage, so `pm uninstall` leaves
+nothing behind.
+
 ### Nothing of our own for the cloud or the scenes
 
 A frame with no scenes is a normal first state: the runtime falls back to its
