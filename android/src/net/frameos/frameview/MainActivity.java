@@ -258,6 +258,11 @@ public class MainActivity extends Activity {
                     } catch (Exception e) {
                         Log.e(TAG, "provision failed: " + e);
                         provisionStatus = "failed: " + e;
+                        // A half-downloaded archive or half-unpacked rootfs
+                        // would be taken for a finished one next time: start
+                        // the next attempt from nothing.
+                        Provision.deleteTree(new File(getFilesDir(), "download"));
+                        Provision.deleteTree(rootfs);
                         return;
                     } finally {
                         provisioning = false;
