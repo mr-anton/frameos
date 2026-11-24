@@ -177,6 +177,17 @@ proot -r <files>/rootfs -b /dev -b /proc -b /sys -w / /usr/bin/env
 - Cost on a Cortex-A7: proot added ~16% CPU while rendering at ~10 fps; the
   runtime's own render was unchanged.
 
+### Nothing of our own for the cloud or the scenes
+
+A frame with no scenes is a normal first state: the runtime falls back to its
+built-in `system/index` (frame URL, address, network, link state), and the cloud
+link is the runtime's own device flow (`cloud/device_flow.nim`: a user code and
+a QR drawn on the panel, started from the frame's portal page or the admin
+`POST /api/cloud/connect`) or a claim code typed on the portal
+(`claimToken`). The app adds **no** pairing screen and no link button of its
+own: it only gives the runtime its network, and the panel keeps the one
+shortcut that needs a keyboard Android provides — Wi-Fi settings.
+
 ### The panel's own settings
 
 A one-finger hold of ~0.9 s in the top-left corner (`ADMIN_CORNER = 140` px)
