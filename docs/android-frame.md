@@ -159,9 +159,11 @@ proot -r <files>/rootfs -b /dev -b /proc -b /sys -w / /usr/bin/env
   runtime is proot's child and survives it, so a restart could leave an orphan
   drawing into the same ashmem region — two pictures mixed on the panel (seen
   2026-11-24). Before every start and in the watchdog the app scans `/proc` for
-  processes whose command line is `/opt/frameos/frameos` (same uid, so it may
-  signal them) and kills them; the watchdog also restarts when the count is not
-  one.
+  processes whose command line *starts with* `/opt/frameos/frameos` (same uid,
+  so it may signal them) and kills them; the watchdog also restarts when the
+  count is not one. It has to be the leading word: proot's own command line
+  carries the runtime path as its last argument, and matching that turned the
+  watchdog into a restart loop.
 - The runtime is the app's own child, so nothing else may start one: the
   watchdog is a `Process` (`exitValue` while running), its RSS comes from
   `/proc/<pid>/statm`, and a wedged render loop is caught by its output going

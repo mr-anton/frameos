@@ -410,7 +410,9 @@ public class MainActivity extends Activity {
             }
             if (pid == android.os.Process.myPid()) continue;
             String command = readSmallFile(new File(entry, "cmdline"));
-            if (command == null || !command.contains("/frameos/frameos")) continue;
+            // proot's own command line carries the runtime path as its last
+            // argument: only a process that STARTS with it is the runtime.
+            if (command == null || !command.startsWith("/opt/frameos/frameos")) continue;
             try {
                 Os.kill(pid, android.system.OsConstants.SIGKILL);
                 Log.w(TAG, "killed a stray runtime " + pid);
@@ -443,7 +445,7 @@ public class MainActivity extends Activity {
                 continue;
             }
             String command = readSmallFile(new File(entry, "cmdline"));
-            if (command != null && command.contains("/frameos/frameos")) count++;
+            if (command != null && command.startsWith("/opt/frameos/frameos")) count++;
         }
         return count;
     }
