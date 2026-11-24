@@ -2,6 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="net.frameos.frameview">
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- The panel shows the SSID and the app writes the rootfs's resolv.conf
+         from the device's own DNS servers (no root: the runtime is its child
+         and uses the same sockets). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
     <application android:label="FrameOS Frame" android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
         <activity android:name=".MainActivity" android:exported="true"

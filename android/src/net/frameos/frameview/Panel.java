@@ -67,7 +67,7 @@ final class Panel extends ScrollView {
         header.addView(done);
         body.addView(header);
 
-        body.addView(text("Four fingers anywhere open and close this panel. The picture keeps running behind it.",
+        body.addView(text("Hold a finger in the top-left corner to open and close this panel. The picture keeps running behind it.",
                 14, MUTED));
 
         body.addView(text("Orientation", 18, TEXT));
@@ -109,6 +109,7 @@ final class Panel extends ScrollView {
         body.addView(actions);
 
         LinearLayout system = row();
+        system.addView(button("Network", v -> host.openWifiSettings()));
         system.addView(button("Android settings", v -> host.openAndroidSettings()));
         system.addView(button("Leave the frame", v -> host.leaveFrame()));
         body.addView(system);

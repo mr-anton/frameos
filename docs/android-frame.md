@@ -164,6 +164,16 @@ proot -r <files>/rootfs -b /dev -b /proc -b /sys -w / /usr/bin/env
   it and counts the bytes for the watchdog.
 - `chroot` and the app's storage both need no privileges here, and the frame
   fd needs no path: the two processes share only the ashmem region.
+- **Network is the app's**: the runtime is its child, so it has the app's uid and
+  its `inet` group and Android lets its sockets out. What it does not have is a
+  resolver file: a rootfs tarball carries no `/etc/resolv.conf`, and the CA
+  anchors a Debian bundle expects live in Android's per-app `cacerts`. The app
+  writes both into the rootfs on start and on every connectivity change
+  (`resolv.conf` from `LinkProperties.getDnsServers()`, the bundle as one
+  concatenation of `/system/etc/security/cacerts/*`), and the panel's Network
+  button opens Android's Wi-Fi settings with the SSID and address on its status
+  line. A helper started by `su` instead of by the app has **no** `inet` group
+  and no network at all — that is a stand-only trap, not a runtime one.
 - Cost on a Cortex-A7: proot added ~16% CPU while rendering at ~10 fps; the
   runtime's own render was unchanged.
 

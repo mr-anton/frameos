@@ -31,6 +31,15 @@ No WebView, no libraries, one Activity.
 ./build.sh          # → out/app.apk (~150 KB with proot and the native lib)
 ```
 
+Network: the runtime keeps Android's (it is the app's child — same uid and the
+same `inet` group, so its sockets are allowed), but its glibc reads
+`/etc/resolv.conf`, which a rootfs tarball does not have: the app writes it into
+the rootfs from the device's own DNS servers, and again on every connectivity
+change. HTTPS inside the rootfs needs trust anchors, so the app also builds
+`etc/ssl/certs/ca-certificates.crt` from `/system/etc/security/cacerts` once. The
+panel's **Network** button opens Android's Wi-Fi settings, and its status line
+shows the SSID and address.
+
 The runtime, the driver and the stands are described in
 `docs/android-frame.md`: the app owns the picture's ashmem region and serves
 its fd on `@frameos-shm`, and dials/serves `@frameos-input` for touches (both

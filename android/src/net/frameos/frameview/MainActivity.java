@@ -1,15 +1,23 @@
 package net.frameos.frameview;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
+import android.net.Network;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.net.LocalSocketAddress;
 import android.os.Bundle;
 import android.os.MemoryFile;
@@ -35,6 +43,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.net.InetAddress;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -144,6 +153,11 @@ public class MainActivity extends Activity {
     // nothing else may start.
     private volatile boolean startPending;
     private volatile Process runtime;
+    private final BroadcastReceiver networkReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            syncNetwork();
+        }
+    };
     // A wedged render loop keeps the process and its memory, and stops writing
     // to chroot.log. Every cycle writes there, and even a scene sleeping an
     // hour writes its line before the sleep, so silence is the signal.
@@ -181,6 +195,9 @@ public class MainActivity extends Activity {
         applyKeepOn(prefs.getBoolean("keepOn", true));
         ensureInput();
         openFrameMemory();
+        syncNetwork();
+        registerReceiver(networkReceiver,
+                new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
         if (frameFd >= 0) new Thread(this::serveShm, "frame-shm").start();
         startRuntime();
         new Thread(this::watchRuntime, "frame-watchdog").start();
@@ -400,6 +417,104 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         if (orientation != null) orientation.disable();
         super.onPause();
+    }
+
+    // ---------------------------------------------------------- the network
+
+    /**
+     * The runtime keeps Android's network (it is this process's child, same
+     * uid, same sockets), but its glibc reads /etc/resolv.conf, which a rootfs
+     * tarball does not carry — on the stand it was a `nameserver` typed in by
+     * hand. Written here from the device's own DNS servers, again whenever the
+     * network changes, so a frame that joins another Wi-Fi keeps resolving.
+     */
+    private void syncNetwork() {
+        try {
+            File etc = new File(getFilesDir(), "rootfs/etc");
+            if (!etc.isDirectory() && !etc.mkdirs()) return;
+            ConnectivityManager cm =
+                    (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            Network network = cm.getActiveNetwork();
+            LinkProperties properties = network == null ? null : cm.getLinkProperties(network);
+            if (properties == null) return;   // offline: keep what is there
+            StringBuilder resolv = new StringBuilder();
+            for (InetAddress dns : properties.getDnsServers()) {
+                resolv.append("nameserver ").append(dns.getHostAddress()).append('\n');
+            }
+            if (resolv.length() == 0) return;
+            try (java.io.FileOutputStream out =
+                         new java.io.FileOutputStream(new File(etc, "resolv.conf"))) {
+                out.write(resolv.toString().getBytes("UTF-8"));
+            }
+            syncCertificates(new File(etc, "ssl/certs"));
+            Log.i(TAG, "resolv.conf: " + resolv.toString().trim().replace('\n', ' '));
+        } catch (Exception e) {
+            Log.w(TAG, "network config: " + e);
+        }
+    }
+
+    /**
+     * HTTPS inside the rootfs needs trust anchors: Android keeps them per-app
+     * as hashed files, and a Debian-style bundle is one concatenation of them.
+     * Made once (the list changes only with a system update).
+     */
+    private void syncCertificates(File dir) {
+        File bundle = new File(dir, "ca-certificates.crt");
+        if (bundle.length() > 0) return;
+        File[] certs = new File("/system/etc/security/cacerts").listFiles();
+        if (certs == null || certs.length == 0) return;
+        if (!dir.isDirectory() && !dir.mkdirs()) return;
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(bundle)) {
+            byte[] buffer = new byte[8192];
+            for (File cert : certs) {
+                try (InputStream in = new java.io.FileInputStream(cert)) {
+                    int got;
+                    while ((got = in.read(buffer)) > 0) out.write(buffer, 0, got);
+                }
+                out.write('\n');
+            }
+            Log.i(TAG, "ca-certificates.crt from " + certs.length + " anchors");
+        } catch (Exception e) {
+            Log.w(TAG, "ca bundle: " + e);
+        }
+    }
+
+    /** What the panel says about the network: SSID and address, or nothing. */
+    String networkState() {
+        try {
+            ConnectivityManager cm =
+                    (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            Network network = cm.getActiveNetwork();
+            LinkProperties properties = network == null ? null : cm.getLinkProperties(network);
+            if (properties == null) return "offline";
+            StringBuilder text = new StringBuilder();
+            String ssid = null;
+            WifiManager wifi = (WifiManager) getApplicationContext()
+                    .getSystemService(Context.WIFI_SERVICE);
+            if (wifi != null) {
+                WifiInfo info = wifi.getConnectionInfo();
+                if (info != null && info.getSSID() != null
+                        && !info.getSSID().contains("unknown")) {
+                    ssid = info.getSSID().replace("\"", "");
+                }
+            }
+            text.append(ssid == null ? "network" : "wifi ").append(ssid == null ? "" : ssid);
+            for (android.net.LinkAddress link : properties.getLinkAddresses()) {
+                String host = link.getAddress().getHostAddress();
+                if (!host.contains(":")) text.append(' ').append(host);
+            }
+            return text.toString().trim();
+        } catch (Exception e) {
+            return "network ?";
+        }
+    }
+
+    void openWifiSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
+        } catch (Exception e) {
+            Log.w(TAG, "wifi settings: " + e);
+        }
     }
 
     // ------------------------------------------------------------ the frame
@@ -886,7 +1001,8 @@ public class MainActivity extends Activity {
         long age = lastFrameMs == 0 ? -1 : System.currentTimeMillis() - lastFrameMs;
         String fresh = age < 0 ? "no frame yet"
                 : "frame " + (age < 2000 ? age + " ms" : (age / 1000) + " s") + " ago";
-        return "scene " + width + "x" + height + ", rotate " + rotate + "\n"
+        return networkState() + "\n"
+                + "scene " + width + "x" + height + ", rotate " + rotate + "\n"
                 + lastFps + " fps, input " + (out != null ? "connected" : "not connected") + "\n"
                 + fresh;
     }
@@ -1125,6 +1241,11 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        try {
+            unregisterReceiver(networkReceiver);
+        } catch (Exception e) {
+            Log.w(TAG, "receiver: " + e);
+        }
         running = false;
         if (isFinishing()) stopRuntime();
         if (orientation != null) orientation.disable();
