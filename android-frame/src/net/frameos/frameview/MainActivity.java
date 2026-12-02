@@ -96,6 +96,7 @@ public class MainActivity extends Activity {
         }
     }
     private static native int sendFd(FileDescriptor socket, int fd, String msg);
+    private static native ByteBuffer mapRegion(int fd, long size);
 
     private final Object lock = new Object();
     private final Bitmap[] slots = new Bitmap[SLOTS];
@@ -480,6 +481,9 @@ public class MainActivity extends Activity {
 
     private boolean extract(String asset, File target) {
         try {
+            // Android 14 and later load only read-only dynamically loaded
+            // files, and an update cannot truncate one: it goes first.
+            target.delete();
             try (InputStream from = getAssets().open(asset);
                  OutputStream to = new java.io.FileOutputStream(target)) {
                 byte[] buffer = new byte[65536];
@@ -488,6 +492,7 @@ public class MainActivity extends Activity {
             }
             target.setReadable(true, true);
             target.setExecutable(true, true);
+            target.setWritable(false, true);
             Log.i(TAG, "unpacked " + asset + " (" + target.length() + " bytes)");
             return true;
         } catch (Exception e) {
@@ -717,34 +722,50 @@ public class MainActivity extends Activity {
 
     /**
      * The picture's memory: an ashmem region this app owns, sized for the panel
-     * and mapped here read-only. The runtime inherits the fd and maps the same
+     * and mapped here. The runtime inherits the fd and maps the same
      * pages (`FRAMEOS_ANDROID_SHM_FD` in the driver), so a frame is RAM and
      * nothing else: no file to create, chmod or share a path to, and no root.
      */
     private void openFrameMemory() {
         // Two slots, the driver's own count; a turned scene has the panel's
-        // pixels either way.
-        int bytes = HEADER_WORDS * 4 + SHM_SLOTS * width * height * 2;
+        // pixels either way. The region must hold the larger of the panel and
+        // frame.json's canvas: it cannot grow later (a mapping that shrinks
+        // under a reader is a SIGBUS), and the default 1280x800 was too small
+        // for the 1080x2640 phone, where the runtime then wrote past it.
+        readCanvas();
+        long pixels = Math.max((long) panelWidth() * panelHeight(),
+                (long) canvasW * canvasH);
+        int bytes = HEADER_WORDS * 4 + (int) (SHM_SLOTS * pixels * 2);
         frameBytes = bytes;
         try {
             frameMemory = new MemoryFile("frameos-frame", bytes);
             FileDescriptor fd = (FileDescriptor) MemoryFile.class
                     .getMethod("getFileDescriptor").invoke(frameMemory);
-            // A number this app picks, above anything the framework hands out
-            // here: dup2 gives it and leaves it off the close-on-exec list, which
-            // is what lets `su` and the runtime inherit it.
-            frameFd = 300;
-            while (new File("/proc/self/fd/" + frameFd).exists()) frameFd++;
+            frameFd = freeFd();
             Os.dup2(fd, frameFd);
-            frameMap = new FileInputStream(fd).getChannel()
-                    .map(FileChannel.MapMode.READ_ONLY, 0, bytes);
+            // Not FileChannel.map: an ashmem fd reports a file size of 0 on
+            // newer kernels (the Moto, Android 16) and a READ_ONLY map then
+            // refuses to extend it, which sent the frame to frame.bin.
+            frameMap = mapRegion(frameFd, bytes);
+            if (frameMap == null) throw new java.io.IOException("mmap of the frame region failed");
             frameMap.order(ByteOrder.LITTLE_ENDIAN);
-            Log.i(TAG, "ashmem " + bytes + " bytes, fd " + frameFd);
+            Log.i(TAG, "frame region " + bytes + " bytes, fd " + frameFd);
         } catch (Exception e) {
-            Log.w(TAG, "ashmem failed, the runtime falls back to frame.bin: " + e);
+            Log.w(TAG, "frame region failed, the runtime falls back to frame.bin: " + e, e);
             frameMap = null;
             frameFd = -1;
         }
+    }
+
+    /**
+     * A number this app picks, above anything the framework hands out here:
+     * dup2 gives it and leaves it off the close-on-exec list, which is what
+     * lets `su` and the runtime inherit it.
+     */
+    private int freeFd() {
+        int fd = 300;
+        while (new File("/proc/self/fd/" + fd).exists()) fd++;
+        return fd;
     }
 
     /**
@@ -784,13 +805,12 @@ public class MainActivity extends Activity {
                 if (map == null) {
                     map = mapFrame(headerBytes);
                     if (map == null) { sleep(300); continue; }
-                    // Whatever the header already names is the previous
-                    // runtime's picture, not a frame for this one: adopt it as
-                    // seen and wait for a publish that follows the mapping.
-                    seen = map.getInt(16);
                 }
                 int slotSeq = map.getInt(16);
-                if (slotSeq == seen) { sleep(3); continue; }
+                // 0 is a region a runtime has just set up and not drawn into
+                // yet (it continues a previous count on a restart, so a live
+                // picture is never 0).
+                if (slotSeq == 0 || slotSeq == seen) { sleep(3); continue; }
                 int w = map.getInt(4), h = map.getInt(8);
                 int rot = map.getInt(24);
                 if (w > 0 && h > 0 && (w != width || h != height)) {

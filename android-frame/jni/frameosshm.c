@@ -1,10 +1,12 @@
-// One thing Java cannot do: hand a file descriptor to another process.
-// The frame's ashmem region is the app's, and the runtime (the app's child) has
-// no way to inherit it — Android's process spawn closes every fd but 0/1/2 —
-// so the fd goes over the abstract socket in SCM_RIGHTS, as a unix program
-// would do it.
+// Two things Java cannot do here. The frame's ashmem region is the app's, and
+// the runtime (the app's child) has no way to inherit it — Android's process
+// spawn closes every fd but 0/1/2 — so the fd goes over the abstract socket in
+// SCM_RIGHTS, as a unix program would do it. And the region is mapped here:
+// FileChannel.map(READ_ONLY) refuses an ashmem fd that reports a file size of
+// 0 (Android 16's kernel does), while mmap takes the size the app already has.
 #include <jni.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 
 /** java.io.FileDescriptor's own int (`getInt$`, a libcore @hide method). */
@@ -45,4 +47,19 @@ Java_net_frameos_frameview_MainActivity_sendFd(JNIEnv *env, jclass clazz,
     ssize_t sent = sendmsg(sock, &mh, 0);
     (*env)->ReleaseStringUTFChars(env, msg, text);
     return (jint)sent;
+}
+
+/**
+ * The region the app reads frames from, mapped for its lifetime. It is mapped
+ * PROT_WRITE too: a PROT_READ mapping of the region did not see what the
+ * runtime wrote after the mapping was made (Android 16 on the Moto: the app
+ * mapped mid-startup and the picture never came), while a shared read-write
+ * one does. The app only ever reads it.
+ */
+JNIEXPORT jobject JNICALL
+Java_net_frameos_frameview_MainActivity_mapRegion(JNIEnv *env, jclass clazz,
+                                                  jint fd, jlong size) {
+    void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) return NULL;
+    return (*env)->NewDirectByteBuffer(env, p, size);
 }

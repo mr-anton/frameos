@@ -14,7 +14,7 @@ set -e
 cd "$(dirname "$0")"
 SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
-JAR="$SDK/platforms/android-24/android.jar"
+JAR="${ANDROID_JAR:-$(ls -d "$SDK"/platforms/android-* | sort -V | tail -1)/android.jar}"
 ABI="${1:-armeabi-v7a}"
 case "$ABI" in
   armeabi-v7a) RT_ABI=armv7; TRIPLE=armv7a-linux-androideabi ;;
@@ -54,14 +54,15 @@ cp ../e2e/assets/bird.png out/assets/frameos/bird.png
 # links them into the APK.
 "$BT/aapt2" compile --dir res -o out/res.zip
 "$BT/aapt2" link -o out/app-unsigned.apk -I "$JAR" --manifest AndroidManifest.xml \
-  -A out/assets out/res.zip --min-sdk-version 21 --target-sdk-version 24
+  -A out/assets out/res.zip --min-sdk-version 24 --target-sdk-version 36
 javac --release 8 -classpath "$JAR" -d out/classes src/net/frameos/frameview/*.java
-"$BT/d8" --lib "$JAR" --min-api 21 --output out out/classes/net/frameos/frameview/*.class
+"$BT/d8" --lib "$JAR" --min-api 24 --output out out/classes/net/frameos/frameview/*.class
 
 # The one native piece: passing the frame's fd to the runtime (jni/).
 CLANG=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/darwin-*/bin | sort -V | tail -1)
 mkdir -p "out/lib/$ABI"
-"$CLANG/${TRIPLE}21-clang" -shared -fPIC -O2 -o "out/lib/$ABI/libframeosshm.so" jni/frameosshm.c
+"$CLANG/${TRIPLE}21-clang" -shared -fPIC -O2 -o "out/lib/$ABI/libframeosshm.so" \
+  -Wl,-z,max-page-size=16384 jni/frameosshm.c
 
 cd out
 zip -q app-unsigned.apk classes.dex
@@ -72,7 +73,7 @@ if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KEYPASS" -keypass "$KEYPASS" \
     -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=FrameOS" >/dev/null 2>&1
 fi
-"$BT/zipalign" -f 4 app-unsigned.apk app-aligned.apk
+"$BT/zipalign" -f -P 16 4 app-unsigned.apk app-aligned.apk
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass "pass:$KEYPASS" --key-pass "pass:$KEYPASS" \
   --out app.apk app-aligned.apk 2>/dev/null || \
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass "pass:$KEYPASS" --key-pass "pass:$KEYPASS" \

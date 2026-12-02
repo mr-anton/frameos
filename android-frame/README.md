@@ -28,6 +28,9 @@ No WebView, no libraries, one Activity.
   `jni/frameosshm.c` is the one native piece of our own: the frame's ashmem fd
   goes to the runtime in `SCM_RIGHTS`, because Android's process spawn inherits
   no fd but 0/1/2.
+- `store/` — what the Play listing needs and the APK does not carry:
+  `icon-512.png` and `feature-graphic.png` (1024×500), both from the iOS
+  `AppIcon.png`; `../docs/android-frame.md` is the code's half.
 - `build.sh` — builds and signs the APK with the SDK tools (no Gradle). The
   signing key is never in the repository: pass `ANDROID_KEYSTORE` /
   `ANDROID_KEYSTORE_PASS` / `ANDROID_KEY_ALIAS`, or a throwaway key is generated

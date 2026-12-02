@@ -26,7 +26,7 @@ android-frame/ (the app)
 ## The transport
 
 The picture lives in an **ashmem region the app owns**, mapped by both
-processes: the app allocates and maps it read-only, the runtime maps the same
+processes: the app allocates and maps it, the runtime maps the same
 pages as its frame buffer. Nothing about a frame touches the flash.
 
 ```
@@ -45,18 +45,29 @@ watchdog restart. `width`/`height` are the scene as the runtime drew it (the
 panel's dims, swapped at 90/270), `rotate` is the turn the app applies while
 drawing,
 and the panel word is fixed (`1280 << 16 | 800` for the DPF103). The region is
-sized once, for the panel: a rotation swaps width and height, so a slot still
-fits and the size never has to change (a mapping that shrinks under a reader is
-a `SIGBUS`).
+sized once, for the larger of the panel and `frame.json`'s canvas: a rotation
+swaps width and height, so a slot still fits and the size never has to change
+(a mapping that shrinks under a reader is a `SIGBUS`).
 
 **The fd travels, not a path.** A process Android spawns inherits no fd but
 0/1/2 — `java.lang.Process` closes the rest — so the app hands the region over
 on an abstract socket of its own (`@frameos-shm`): the driver connects, writes
 `F\n`, and reads back the size as text with the fd attached in `SCM_RIGHTS`
-(`android-frame/jni/frameosshm.c` is the one native piece, 40 lines; the driver's
+(`android-frame/jni/frameosshm.c` is the one native piece; the driver's
 `requestShm` is the other side). Reopening `/proc/<pid>/fd/<n>` is not an
 option: on this kernel it opens a fresh, empty ashmem region (`mmap` fails with
 `EINVAL`).
+
+The app's own mapping is in that file too. `FileChannel.map` refuses an ashmem
+fd that reports a file size of 0 — what newer kernels (Android 16 on the Moto)
+do — while `mmap` takes the size the app already knows. It is mapped
+`PROT_READ | PROT_WRITE` although the app only reads: a `PROT_READ` mapping did
+not see the runtime's later writes on Android 16 (the app mapped mid-startup
+and the panel stayed black; 11 of 11 launches draw with the writable one). The app also
+draws the first picture it finds in the region instead of waiting for a publish
+after its mapping: the runtime can render before the app's read thread is up
+(the Moto, 57 ms against the app's ~150), and waiting showed a black panel
+until the scene's next frame, an hour for a clock.
 
 `$FRAMEOS_ANDROID_DIR/frame.bin` remains as the fallback for a runtime started
 with no app, or an app that could not make a region: same layout, one
@@ -345,7 +356,12 @@ runtime in the APK as `lib/<abi>/libframeosrt.so`, which the installer extracts
 into `nativeLibraryDir` (the only place Android 10 and later execute from), and
 signs with `versionCode`/`versionName` from `AndroidManifest.xml`
 (`2026111701` / `2026.11.17`): Google Play refuses a code it has seen, so the
-two move together at each upload.
+two move together at each upload. `aapt2 link` sets
+`--min-sdk-version 24 --target-sdk-version 36`: Play has taken only target 36
+for new apps and updates since 2026-08-31. `javac` and `d8` compile against the
+newest platform's `android.jar` (`ANDROID_JAR` overrides), not the API 24 one,
+so `SharedMemory`-era classes are on the classpath while old devices still get
+the old path.
 
 ## Running it on an emulator
 
@@ -412,6 +428,19 @@ edge swipes if the frame should change scenes from the screen:
   `android:extractNativeLibs="true"`, the only place Android 10 and later let an
   app execute a binary from. Executing it from the app's own storage, which is
   what this did up to Android 9, is refused there (`avc: denied … execute`).
+- **targetSdk 36 ignores the `landscape` lock on large screens.** From API 36
+  Android ignores `screenOrientation` and `resizeableActivity` where the
+  smallest width is 600dp or more (tablets, an unfolded large foldable in
+  desktop mode). The window-is-the-panel design expects the panel's own
+  orientation; phones (the Razr+ inner screen is 411dp) and the DPF103 stay
+  below it, so they are unaffected. A tablet listing would need an adaptive
+  layout, or the temporary per-app opt-out (`PROPERTY_COMPAT_ALLOW_ORIENTATION_OVERRIDE`,
+  gone in API 37).
+- **16 KB page sizes are linked for, not run on.** Every ELF here is linked
+  with `-Wl,-z,max-page-size=16384` (the runtime, `libframeosshm.so`, OpenSSL)
+  because Play requires it of an app targeting Android 15+, but the devices at
+  hand report 4 KB pages (`getconf PAGESIZE`), so a 16 KB boot was not run
+  (2026-12-02).
 
 ## What Android does not do
 
