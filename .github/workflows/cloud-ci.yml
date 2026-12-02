@@ -121,7 +121,7 @@ jobs:
     # forks stay on GitHub's. The turbo cache still comes from (and goes to)
     # GitHub's cache, which keeps a pull request's entries away from main's:
     # deploy below replays this job's build into production.
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || 'epyc-16' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || 'ubuntu-latest' }}
     permissions:
       contents: read
 
@@ -209,7 +209,7 @@ jobs:
     # real command queue against 10 s waits: on a pool saturated by other
     # pull requests' runs, two of its tests timed out on real hub races
     # (2026-11-14; a refused patch, #756, and a revocation during the hello).
-    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || !matrix.pool) && 'ubuntu-latest' || 'epyc-16' }}
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || !matrix.pool) && 'ubuntu-latest' || 'ubuntu-latest' }}
     permissions:
       contents: read
     strategy:
