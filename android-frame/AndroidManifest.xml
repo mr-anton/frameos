@@ -1,14 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="net.frameos.frameview"
-    android:versionCode="1" android:versionName="0.1">
+    android:versionCode="2026111701" android:versionName="2026.11.17">
     <uses-permission android:name="android.permission.INTERNET"/>
     <!-- The panel shows the SSID and the app writes the rootfs's resolv.conf
          from the device's own DNS servers (no root: the runtime is its child
          and uses the same sockets). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+    <!-- extractNativeLibs: the runtime is executed from nativeLibraryDir, and
+         a compressed .so in the APK is never extracted there. -->
     <application android:label="FrameOS Frame" android:icon="@drawable/ic_launcher"
+        android:extractNativeLibs="true"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
         <activity android:name=".MainActivity" android:exported="true"
