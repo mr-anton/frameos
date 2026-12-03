@@ -14,7 +14,9 @@ set -e
 cd "$(dirname "$0")"
 SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
-JAR="$SDK/platforms/android-24/android.jar"
+# The newest platform jar, not 24: the app compiles against SharedMemory
+# (API 27) with a Build.VERSION guard, while targetSdk stays 24.
+JAR="$(ls -d "$SDK"/platforms/android-* | sort -V | tail -1)/android.jar"
 ABI="${1:-armeabi-v7a}"
 case "$ABI" in
   armeabi-v7a) RT_ABI=armv7; TRIPLE=armv7a-linux-androideabi ;;
