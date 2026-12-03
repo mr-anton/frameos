@@ -16,7 +16,9 @@ SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
 # The newest platform jar rather than 24: the sources are compiled against the
 # current SDK surface, while targetSdk stays 24 for the frames it runs on.
-JAR="$(ls -d "$SDK"/platforms/android-* | sort -V | tail -1)/android.jar"
+# Only numbered platforms: the preview sandboxes (android-UpsideDownCake…)
+# sort after android-36 and carry stubs that may not be the release surface.
+JAR="$(ls -d "$SDK"/platforms/android-* | grep -E "/android-[0-9]+$" | sort -V | tail -1)/android.jar"
 ABI="${1:-armeabi-v7a}"
 case "$ABI" in
   armeabi-v7a) RT_ABI=armv7; TRIPLE=armv7a-linux-androideabi ;;
