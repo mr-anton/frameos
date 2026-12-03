@@ -188,9 +188,9 @@ The runtime is an ELF built for Android itself (bionic, NDK clang) and travels
 in the APK as a native library, `lib/<abi>/libframeosrt.so`: since Android 10
 `nativeLibraryDir` (where the installer puts it, with
 `android:extractNativeLibs="true"`) is the one place an app may execute a
-binary from. The app runs it from there as a child, and unpacks only the two
-OpenSSL libraries and the default scene's picture into its own storage — no
-`proot`, no rootfs, no `chroot`, no `su`, no `LD_PRELOAD` shim:
+binary from. The app runs it from there as a child, and unpacks only the
+default scene's picture into its own storage — no `proot`, no rootfs, no
+`chroot`, no `su`, no `LD_PRELOAD` shim:
 
 ```
 <nativeLibraryDir>/libframeosrt.so
@@ -198,8 +198,8 @@ OpenSSL libraries and the default scene's picture into its own storage — no
   FRAMEOS_CONFIG=<files>/boot/frame.json
   FRAMEOS_SCENES_JSON=<files>/boot/scenes.json
   TMPDIR=<files>/tmp                  # Android has no /tmp
-  LD_LIBRARY_PATH=<files>/lib         # libssl.so.3, libcrypto.so.3
-  FRAMEOS_LIBCRYPTO_PATH=<files>/lib/libcrypto.so.3
+  LD_LIBRARY_PATH=<nativeLibraryDir>  # libssl.so, libcrypto.so
+  FRAMEOS_LIBCRYPTO_PATH=<nativeLibraryDir>/libcrypto.so
 ```
 
 - **The driver is inside the binary.** `generate_driver_sources.py
@@ -210,10 +210,12 @@ OpenSSL libraries and the default scene's picture into its own storage — no
   scene as it was drawn plus `renderRotation()`, so this panel's turn stays
   the app's `canvas.rotate` and the runtime does not rotate again.
 - **OpenSSL is loaded at run time.** Nim's static-link branch of the OpenSSL
-  wrapper predates the 1.1 API that mummy's TLS server uses, so `libssl.so.3`
-  and `libcrypto.so.3` are built for Android beside the runtime and unpacked
-  into `files/lib`; `LD_LIBRARY_PATH` lets the dynamic linker find them by
-  soname, and the cloud key's Ed25519 gets `libcrypto` by path.
+  wrapper predates the 1.1 API that mummy's TLS server uses, so `libssl.so`
+  and `libcrypto.so` are built for Android beside the runtime and travel in
+  `lib/<abi>/` like it (the installer extracts them, read-only, which Android
+  14's dynamic code loading wants); `LD_LIBRARY_PATH` is `nativeLibraryDir`,
+  so the dynamic linker finds them by soname, and the cloud key's Ed25519 gets
+  `libcrypto` by path.
 - **bionic has no `glob(3)`** before API 28, and Nim's `walkFiles` (SSL cert
   dirs, uploaded scene files) calls it: `android-frame/board/glob.c` is linked
   in. It covers what a frame asks for — a directory prefix and a basename
@@ -338,6 +340,7 @@ docker build --platform linux/amd64 -t frameos-android-build \
 ./build-runtime-android.sh arm64   # → out/frameos-android-arm64
 
 ./build.sh armeabi-v7a             # → out/app.apk (runtime + OpenSSL + the JNI lib)
+./build-bundle.sh                  # → out/bundle/app.aab (both ABIs, Play's format)
 ```
 
 `build-runtime-android.sh` rsyncs the tree to `../../.build` (outside the
@@ -352,8 +355,9 @@ The result is a stripped PIE ELF (32-bit ARM, interpreter
 `build.sh` needs those files in `out/` (or `FRAMEOS_RUNTIME` /
 `FRAMEOS_LIBCRYPTO` naming another build), signs with
 `ANDROID_KEYSTORE` or a throwaway key, and leaves only the APK. It puts the
-runtime in the APK as `lib/<abi>/libframeosrt.so`, which the installer extracts
-into `nativeLibraryDir` (the only place Android 10 and later execute from), and
+runtime and OpenSSL in the APK as `lib/<abi>/libframeosrt.so`, `libssl.so` and
+`libcrypto.so`, which the installer extracts into `nativeLibraryDir` (the only
+place Android 10 and later execute and load code from), and
 signs with `versionCode`/`versionName` from `AndroidManifest.xml`
 (`2026111701` / `2026.11.17`): Google Play refuses a code it has seen, so the
 two move together at each upload. `aapt2 link` sets
@@ -362,6 +366,17 @@ for new apps and updates since 2026-08-31. `javac` and `d8` compile against the
 newest platform's `android.jar` (`ANDROID_JAR` overrides), not the API 24 one,
 so `SharedMemory`-era classes are on the classpath while old devices still get
 the old path.
+
+`build-bundle.sh` is Play's artifact, no Gradle: `aapt2 link --proto-format`
+gives the module (`resources.pb`), `bundletool build-bundle` wraps it, and
+`jarsigner` signs it with the upload key (`ANDROID_KEYSTORE`,
+`ANDROID_KEYSTORE_PASS`, `ANDROID_KEY_ALIAS`; the `.debug.keystore` is for a
+local check only). `BUNDLETOOL_JAR` names `bundletool-all-<version>.jar`
+(the default looks in `~/Library/Caches/frameos`). Both ABIs go in one bundle
+and each carries its own OpenSSL — that is why the libraries are no longer
+assets: an AAB's `assets/` is shared by every ABI. `bundletool validate`
+passes, and the universal APK built from the bundle installs and draws on the
+DPF103 (API 25).
 
 ## Running it on an emulator
 
@@ -377,8 +392,8 @@ Headless, without the app (the driver falls back to `frame.bin`):
 
 ```sh
 adb -s emulator-5556 push out/frameos-android-arm64 /data/local/tmp/frameos
-adb -s emulator-5556 push out/frameos-android-arm64.libssl.so /data/local/tmp/lib/libssl.so.3
-adb -s emulator-5556 push out/frameos-android-arm64.libcrypto.so /data/local/tmp/lib/libcrypto.so.3
+adb -s emulator-5556 push out/frameos-android-arm64.libssl.so /data/local/tmp/lib/libssl.so
+adb -s emulator-5556 push out/frameos-android-arm64.libcrypto.so /data/local/tmp/lib/libcrypto.so
 adb -s emulator-5556 shell 'chmod 755 /data/local/tmp/frameos; mkdir -p /data/local/tmp/ao'
 adb -s emulator-5556 shell 'cd /data/local/tmp && LD_LIBRARY_PATH=/data/local/tmp/lib \
   TMPDIR=/data/local/tmp/tmp FRAMEOS_ANDROID_DIR=/data/local/tmp/ao \

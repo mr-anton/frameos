@@ -326,10 +326,11 @@ public class MainActivity extends Activity {
                 // (spools, image decodes) live on the app's own storage.
                 pb.environment().put("TMPDIR", tmp.getPath());
                 // OpenSSL is loaded at run time by soname, and the cloud key's
-                // Ed25519 dlopens libcrypto by path: both live here.
-                pb.environment().put("LD_LIBRARY_PATH", new File(files, "lib").getPath());
-                pb.environment().put("FRAMEOS_LIBCRYPTO_PATH",
-                        new File(files, "lib/libcrypto.so").getPath());
+                // Ed25519 dlopens libcrypto by path: both travel in the APK's
+                // lib/<abi>/ and are unpacked by the installer.
+                String nativeDir = getApplicationInfo().nativeLibraryDir;
+                pb.environment().put("LD_LIBRARY_PATH", nativeDir);
+                pb.environment().put("FRAMEOS_LIBCRYPTO_PATH", nativeDir + "/libcrypto.so");
                 // Android's anchors are MD5-named, which OpenSSL 3 will not
                 // look up in a directory: one bundle, and the runtime loads it.
                 File ca = writeCertBundle(files);
@@ -411,15 +412,15 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * The runtime travels in the APK as a native library the installer
-     * extracts: since Android 10 nativeLibraryDir is the one place this app is
-     * allowed to execute a binary from. The one shared library it dlopens and
-     * the default scene's picture are still assets, unpacked on start when the
-     * APK is newer than the last unpack (so an update replaces them, and a
-     * same-size rebuild is not missed), into the app's own storage.
+     * The runtime, the OpenSSL libraries it dlopens and the JNI piece travel in
+     * the APK as native libraries the installer extracts: nativeLibraryDir is
+     * the one place Android 10 and later run code from, and a file there is
+     * read-only, which Android 14's dynamic code loading wants. Only the
+     * default scene's picture is still an asset, unpacked on start when the
+     * APK is newer than the last unpack (so an update replaces it, and a
+     * same-size rebuild is not missed).
      */
     private boolean extractRuntime(File files) {
-        File lib = new File(files, "lib");
         File stamp = new File(files, "runtime.stamp");
         String version;
         try {
@@ -429,15 +430,13 @@ public class MainActivity extends Activity {
             version = String.valueOf(System.currentTimeMillis());
         }
         if (version.equals(readSmallFile(stamp))
-                && new File(lib, "libssl.so").isFile()
-                && new File(lib, "libcrypto.so").isFile()) return true;
-        // A build from before the move to nativeLibraryDir left a copy here:
-        // the installer's is what runs now, and 30+ MB is not kept twice.
+                && new File(files, "assets/bird.png").isFile()) return true;
+        // Builds from before the move left these in the app's own storage: the
+        // installer's are what runs now, and 40+ MB is not kept twice.
         new File(files, "bin/frameos").delete();
-        if (!lib.isDirectory() && !lib.mkdirs()) return false;
+        new File(files, "lib/libssl.so").delete();
+        new File(files, "lib/libcrypto.so").delete();
         new File(files, "assets").mkdirs();
-        if (!extract("frameos/libssl.so", new File(lib, "libssl.so"))) return false;
-        if (!extract("frameos/libcrypto.so", new File(lib, "libcrypto.so"))) return false;
         // The default scene's first picture (src/scenes/default.nim).
         extract("frameos/bird.png", new File(files, "assets/bird.png"));
         try (java.io.FileOutputStream out = new java.io.FileOutputStream(stamp)) {
@@ -481,9 +480,6 @@ public class MainActivity extends Activity {
 
     private boolean extract(String asset, File target) {
         try {
-            // Android 14 and later load only read-only dynamically loaded
-            // files, and an update cannot truncate one: it goes first.
-            target.delete();
             try (InputStream from = getAssets().open(asset);
                  OutputStream to = new java.io.FileOutputStream(target)) {
                 byte[] buffer = new byte[65536];
@@ -492,7 +488,6 @@ public class MainActivity extends Activity {
             }
             target.setReadable(true, true);
             target.setExecutable(true, true);
-            target.setWritable(false, true);
             Log.i(TAG, "unpacked " + asset + " (" + target.length() + " bytes)");
             return true;
         } catch (Exception e) {

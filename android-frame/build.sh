@@ -42,13 +42,16 @@ ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
 mkdir -p out/classes out/assets out/lib/$ABI
 [ -d assets ] && cp -a assets/. out/assets/
 # aapt2 packs a file in lib/ only if it is named lib*.so; the runtime is an
-# executable, the installer is what puts it in nativeLibraryDir.
+# executable and OpenSSL is dlopened by soname, the installer is what puts
+# them in nativeLibraryDir (and a .so there is read-only, which Android 14's
+# dynamic code loading wants).
 cp "$RUNTIME" out/lib/$ABI/libframeosrt.so
+cp "$LIBSSL" out/lib/$ABI/libssl.so
+cp "$LIBCRYPTO" out/lib/$ABI/libcrypto.so
 mkdir -p out/assets/frameos
-cp "$LIBSSL" out/assets/frameos/libssl.so
-cp "$LIBCRYPTO" out/assets/frameos/libcrypto.so
 # The source build's default scene draws this (src/scenes/default.nim,
-# "./assets/bird.png"); the release ships it in /srv/assets.
+# "./assets/bird.png"); the release ships it in /srv/assets. It is the only
+# asset left: OpenSSL is in lib/<abi>/ now.
 cp ../e2e/assets/bird.png out/assets/frameos/bird.png
 # One drawable: the launcher icon. aapt2 compiles the still resources, then
 # links them into the APK.
