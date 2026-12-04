@@ -242,6 +242,35 @@ suite "web route behavior":
     check loginWithSession.status == 302
     check loginWithSession.header("location") == "/admin"
 
+    # The admin QR's one-time link: the runtime mints it for the phone, the
+    # phone's first visit signs it in, and the second is the login page.
+    let minted = httpRequest(
+      server.port,
+      "POST",
+      "/api/admin/login-token",
+      headers = [("Content-Type", "application/json"), ("Cookie", adminCookie)],
+      body = "{}",
+    )
+    check minted.status == 200
+    let loginToken = parseJson(minted.body)["token"].getStr()
+    check loginToken.len > 0
+    let tokenLogin = httpRequest(server.port, "GET", "/login?t=" & loginToken)
+    check tokenLogin.status == 302
+    check tokenLogin.header("location") == "/admin"
+    let tokenCookie = tokenLogin.header("set-cookie").split(";", 1)[0]
+    check tokenCookie.startsWith("frame_admin_session=")
+    check httpRequest(server.port, "GET", "/admin",
+      headers = [("Cookie", tokenCookie)]).status == 200
+    check httpRequest(server.port, "GET", "/login?t=" & loginToken).status == 200
+    # Only a session mints one, and the access key still does not.
+    check httpRequest(
+      server.port,
+      "POST",
+      "/api/admin/login-token",
+      headers = [("Content-Type", "application/json")],
+      body = "{}",
+    ).status == 401
+
     config.frameAdminAuth = %*{}
     configureServerState(config)
     let adminUnauthorized = httpRequest(server.port, "GET", "/admin")

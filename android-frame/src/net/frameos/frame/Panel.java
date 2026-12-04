@@ -51,6 +51,7 @@ final class Panel extends FrameLayout {
     private final Button unlinkButton;
     private final TextView title;
     private final ImageView qr;
+    private final ImageView adminQr;
 
     private long cloudRetryMs;
     private final Runnable tick = new Runnable() {
@@ -62,7 +63,8 @@ final class Panel extends FrameLayout {
             updateName();
             String link = host.frameUrl();
             boolean newLink = !link.equals(shownLink);
-            boolean noQr = !link.isEmpty() && qr.getVisibility() != View.VISIBLE
+            boolean noQr = !link.isEmpty()
+                    && (qr.getVisibility() != View.VISIBLE || adminQr.getVisibility() != View.VISIBLE)
                     && System.currentTimeMillis() - qrAttemptMs > 4000;
             if (newLink || noQr) refresh();
             diagnostics.setText(host.diagnostics());
@@ -176,7 +178,7 @@ final class Panel extends FrameLayout {
         body.addView(cloudActions);
 
         body.addView(text("Sign in", 18, TEXT));
-        body.addView(text("The frame page and its scene API ask for the key below. The admin login opens the frame page's own settings.",
+        body.addView(text("The frame page and its scene API ask for the key below; the first QR opens it. The second QR signs a phone in to the frame page's own settings.",
                 13, MUTED));
         credentials = text("", 14, TEXT);
         credentials.setTypeface(Typeface.MONOSPACE);
@@ -187,6 +189,15 @@ final class Panel extends FrameLayout {
         LinearLayout.LayoutParams qrParams = new LinearLayout.LayoutParams(dp(220), dp(220));
         qrParams.setMargins(0, dp(8), 0, 0);
         body.addView(qr, qrParams);
+
+        body.addView(text("Admin", 18, TEXT));
+        body.addView(text("One scan, one sign-in: the link behind this QR is spent by the first phone that opens it and expires in five minutes.",
+                13, MUTED));
+        adminQr = new ImageView(host);
+        adminQr.setAdjustViewBounds(true);
+        LinearLayout.LayoutParams adminQrParams = new LinearLayout.LayoutParams(dp(220), dp(220));
+        adminQrParams.setMargins(0, dp(8), 0, 0);
+        body.addView(adminQr, adminQrParams);
 
         body.addView(text("Status", 18, TEXT));
         diagnostics = text("", 14, MUTED);
@@ -214,15 +225,20 @@ final class Panel extends FrameLayout {
                 + "\nAdmin: " + MainActivity.ADMIN_USER + " / " + host.adminPassword());
         qr.setImageBitmap(null);
         qr.setVisibility(View.GONE);
+        adminQr.setImageBitmap(null);
+        adminQr.setVisibility(View.GONE);
         if (!link.isEmpty()) {
-            // The runtime draws it; the request is a network call to this
-            // device's own server, so it does not run on the UI thread.
+            // The runtime draws them; the requests are network calls to this
+            // device's own server, so they do not run on the UI thread.
             qrAttemptMs = System.currentTimeMillis();
             new Thread(() -> {
-                android.graphics.Bitmap bitmap = host.frameQr(link);
+                android.graphics.Bitmap page = host.frameQr(link);
+                android.graphics.Bitmap admin = host.adminQr();
                 host.runOnUiThread(() -> {
-                    qr.setImageBitmap(bitmap);
-                    qr.setVisibility(bitmap == null ? View.GONE : View.VISIBLE);
+                    qr.setImageBitmap(page);
+                    qr.setVisibility(page == null ? View.GONE : View.VISIBLE);
+                    adminQr.setImageBitmap(admin);
+                    adminQr.setVisibility(admin == null ? View.GONE : View.VISIBLE);
                 });
             }, "frame-qr").start();
         }

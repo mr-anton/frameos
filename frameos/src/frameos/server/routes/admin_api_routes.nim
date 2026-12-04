@@ -112,6 +112,15 @@ proc addAdminApiRoutes*(router: var Router) =
     request.respond(Http200, headers, png)
   )
 
+  # The admin QR's link (`web_routes.nim` `/login?t=`): only a session may mint
+  # one, and the phone's first visit spends it.
+  router.post("/api/admin/login-token", proc(request: Request) {.gcsafe.} =
+    if not hasAdminAccess(request):
+      jsonResponse(request, Http401, %*{"detail": "Unauthorized"})
+      return
+    jsonResponse(request, Http200, %*{"token": createAdminLoginToken()})
+  )
+
   router.get("/api/settings", proc(request: Request) {.gcsafe.} =
     if not hasAdminAccess(request):
       jsonResponse(request, Http401, %*{"detail": "Unauthorized"})

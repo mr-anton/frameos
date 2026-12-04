@@ -305,8 +305,11 @@ the way the frame hangs is chosen before a picture is there.
 The sheet holds what only the Android side knows: orientation (Auto, the
 accelerometer as before, or a fixed `rotate` for a frame hung on its side),
 brightness, night dimming, keep-awake, a status line (scene size, rotate, fps,
-input, age of the last frame), the frame page's link with its access key, the
-admin login and a QR of that link (the runtime draws it), Link to cloud,
+input, age of the last frame), the frame page's link with its access key and a
+QR of that link (the runtime draws it), an "Admin" QR beside it that signs a
+phone in to the admin panel once — the runtime mints a one-time token for it
+(`POST /api/admin/login-token`, spent by `GET /login?t=`, five minutes at most;
+`auth.nim` `createAdminLoginToken`) — the admin login itself, Link to cloud,
 Redraw and Restart FrameOS through the runtime's
 frame API on localhost, Android settings, and Leave the frame (Settings >
 Home: the app is the home screen, so this is the way out). It is all kept in

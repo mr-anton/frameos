@@ -479,3 +479,14 @@ suite "Server auth helpers":
     let invalid = makeRequest(headers = @[("cookie", ADMIN_SESSION_COOKIE & "=bad-token")])
     check hasAdminSession(valid)
     check not hasAdminSession(invalid)
+
+  test "admin login tokens are single-use and expire":
+    let token = createAdminLoginToken()
+    check token.len > 0
+    check consumeAdminLoginToken(token)
+    check not consumeAdminLoginToken(token)
+    check not consumeAdminLoginToken("")
+    # Expired before it was ever scanned: worth nothing, and gone.
+    let stale = createAdminLoginToken(ttlSeconds = -1)
+    check not consumeAdminLoginToken(stale)
+    check not consumeAdminLoginToken(stale)

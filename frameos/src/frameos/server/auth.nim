@@ -320,6 +320,41 @@ proc createAdminSession*(ttlSeconds = ADMIN_SESSION_TTL_SECONDS): string {.gcsaf
   let nonce = secureRandomToken()
   ADMIN_SESSION_TOKEN_VERSION & "." & $expiresAt & "." & nonce & "." & adminSessionSignature(expiresAt, nonce)
 
+const ADMIN_LOGIN_TOKEN_SECONDS* = 5 * 60
+
+var
+  adminLoginTokenLock: Lock
+  adminLoginTokens: Table[string, int64]
+initLock(adminLoginTokenLock)
+
+proc createAdminLoginToken*(ttlSeconds = ADMIN_LOGIN_TOKEN_SECONDS): string {.gcsafe.} =
+  ## A one-time password for one admin session. The Android panel puts it in
+  ## the QR a phone scans (`MainActivity.adminQr`): `/login?t=` spends it, and
+  ## a second visit with the same link is the login page. Minted behind an
+  ## admin session, never printed on a scene, and gone in minutes.
+  result = secureRandomToken()
+  let now = int64(epochTime())
+  let expiresAt = int64(epochTime() + float(ttlSeconds))
+  {.gcsafe.}:
+    withLock adminLoginTokenLock:
+      var expired: seq[string]
+      for token, expiry in adminLoginTokens:
+        if expiry <= now:
+          expired.add(token)
+      for token in expired:
+        adminLoginTokens.del(token)
+      adminLoginTokens[result] = expiresAt
+
+proc consumeAdminLoginToken*(token: string): bool {.gcsafe.} =
+  ## True once for a live token: it is removed before the answer, so two
+  ## browsers racing one link cannot both sign in.
+  {.gcsafe.}:
+    withLock adminLoginTokenLock:
+      let expiry = adminLoginTokens.getOrDefault(token)
+      if expiry != 0:
+        adminLoginTokens.del(token)
+        result = expiry > int64(epochTime())
+
 proc invalidateAdminSessionToken(token: string) =
   # Logout clears the browser cookie. Signed sessions remain valid until their
   # embedded expiry if a client keeps an old cookie value.

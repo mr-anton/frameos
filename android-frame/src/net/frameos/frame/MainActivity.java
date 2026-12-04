@@ -829,7 +829,14 @@ public class MainActivity extends Activity {
      * frame has no IPv4 address yet.
      */
     String frameUrl() {
+        String origin = frameOrigin();
+        if (origin.isEmpty()) return "";
         String key = frameAccessKey();
+        return origin + (key.isEmpty() ? "/" : "/c?k=" + key);
+    }
+
+    /** `http://<the frame's IPv4>:8787`; empty until it has an address. */
+    private String frameOrigin() {
         String host = null;
         try {
             ConnectivityManager cm =
@@ -845,8 +852,7 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             Log.w(TAG, "no address: " + e);
         }
-        if (host == null) return "";
-        return "http://" + host + ":8787" + (key.isEmpty() ? "/" : "/c?k=" + key);
+        return host == null ? "" : "http://" + host + ":8787";
     }
 
     void openWifiSettings() {
@@ -1964,6 +1970,54 @@ public class MainActivity extends Activity {
 
     private static String jsonEscape(String value) {
         return value.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
+
+    /**
+     * The admin panel's QR: the runtime mints a one-time token for it, and
+     * `/login?t=` signs the phone in and lands on /admin. The link is spent by
+     * that first scan and expires in five minutes (auth.nim). Null until the
+     * runtime answers.
+     */
+    Bitmap adminQr() {
+        String origin = frameOrigin();
+        if (origin.isEmpty()) return null;
+        String token = adminLoginToken();
+        if (token == null) return null;
+        return frameQr(origin + "/login?t=" + token);
+    }
+
+    private String adminLoginToken() {
+        try {
+            String cookie = sessionCookie;
+            if (cookie == null) {
+                cookie = adminLogin();
+                if (cookie == null) return null;
+                sessionCookie = cookie;
+            }
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:8787/api/admin/login-token").openConnection();
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(5000);
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setRequestProperty("Cookie", cookie);
+            c.getOutputStream().write("{}".getBytes("UTF-8"));
+            int code = c.getResponseCode();
+            if (code == 401) sessionCookie = null;
+            if (code != 200) return null;
+            try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream body = new ByteArrayOutputStream();
+                byte[] buffer = new byte[2048];
+                int read;
+                while ((read = in.read(buffer)) > 0) body.write(buffer, 0, read);
+                String token = new JSONObject(body.toString("UTF-8")).optString("token", "");
+                return token.isEmpty() ? null : token;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "admin login token failed: " + e);
+            return null;
+        }
     }
 
     /**

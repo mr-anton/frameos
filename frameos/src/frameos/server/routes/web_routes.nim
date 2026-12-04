@@ -221,6 +221,14 @@ proc addWebRoutes*(router: var Router, connectionsState: ConnectionsState, admin
   router.get("/login", proc(request: Request) {.gcsafe.} =
     if not adminPanelEnabled():
       request.respond(Http401, body = "Admin panel disabled")
+    elif request.queryParams.contains("t") and
+        consumeAdminLoginToken(request.queryParams["t"]):
+      # The admin QR's one-time link: sign in and spend it. A spent or expired
+      # token falls through to the ordinary login page.
+      var headers: mummy.HttpHeaders
+      headers["Location"] = "/admin"
+      headers["Set-Cookie"] = adminSessionCookieHeader(request, createAdminSession())
+      request.respond(Http302, headers)
     elif not adminAuthEnabled():
       redirectTo(request, "/admin")
     elif hasAdminSession(request):
