@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -33,8 +34,10 @@ import android.system.Os;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.OrientationEventListener;
+import android.view.Surface;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.Gravity;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.Toast;
@@ -133,6 +136,7 @@ public class MainActivity extends Activity {
     // socket with EBADF once the local went out of scope.
     private LocalSocket inputSocket;
     private LocalServerSocket server;
+    private LocalServerSocket shmServer;
     private boolean served;
     private boolean drawnOnce;
     private volatile long reloadStartedMs;
@@ -173,9 +177,13 @@ public class MainActivity extends Activity {
     private static final int UNSET = -2;
     // This panel's controller (gslX680) stops reporting after multi-finger
     // gestures (upstream's four-finger tap also never fires: it sees three),
-    // so the panel opens on a one-finger hold in the top-left corner.
-    private static final int ADMIN_CORNER = 140;      // px on either axis
+    // so the panel opens on a one-finger hold in the top-left corner. The
+    // corner is a finger's size, not a share of the screen: the frame's own
+    // panel is 160 dpi (140 px is 22 mm) and a phone's is about 420 dpi,
+    // where the same 140 px was an 8 mm corner nobody could hit.
+    private static final int ADMIN_CORNER_DP = 140;
     private static final long ADMIN_HOLD_MS = 900;
+    private int adminCorner;
     private SharedPreferences prefs;
     private int storedRotate = AUTO;
     private Panel panel;
@@ -218,6 +226,25 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences("frame", MODE_PRIVATE);
+        adminCorner = Math.round(ADMIN_CORNER_DP * getResources().getDisplayMetrics().density);
+        // The window takes the device's own side up, not a landscape one: a
+        // phone held the way a phone is held would show the whole frame on its
+        // side (the Moto, 2026-12-03). A frame's display never turns under this
+        // activity, so it keeps the side it has.
+        int turn = getWindowManager().getDefaultDisplay().getRotation();
+        if (turn == Surface.ROTATION_90 || turn == Surface.ROTATION_270) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        }
+        // Before anything binds a socket or starts a runtime: a second instance
+        // takes the frame from the first, which stops first.
+        takeOverFrame();
+        android.content.IntentFilter zones = new android.content.IntentFilter(Intent.ACTION_TIMEZONE_CHANGED);
+        // A protected broadcast: only the system sends it, and only it is let in.
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(timeZoneChanged, zones, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(timeZoneChanged, zones);
+        }
         storedRotate = prefs.getInt("rotate", UNSET);
         boolean firstRun = storedRotate == UNSET;
         if (firstRun) {
@@ -272,7 +299,6 @@ public class MainActivity extends Activity {
             deviceRotate = storedRotate;
             requestRotate(storedRotate);
         }
-        if (firstRun) showPanel();
     }
 
     /**
@@ -302,7 +328,8 @@ public class MainActivity extends Activity {
                     provisioning = true;
                     try {
                         Provision.writeConfig(files, panelWidth(), panelHeight(),
-                                java.util.TimeZone.getDefault().getID(), adminPassword());
+                                java.util.TimeZone.getDefault().getID(), adminPassword(),
+                                Provision.deviceName(this));
                     } catch (Exception e) {
                         Log.e(TAG, "frame.json: " + e);
                         provisionStatus = "no config: " + e;
@@ -319,6 +346,26 @@ public class MainActivity extends Activity {
                     } catch (Exception e) {
                         Log.w(TAG, "frame.json access: " + e);
                     }
+                }
+                // Before the runtime reads the file: the device's name and zone,
+                // while the frame has not been given ones of its own.
+                try {
+                    if (Provision.syncSize(files, panelWidth(), panelHeight())) {
+                        // A new canvas is a new picture: the runtime reads it
+                        // when it starts, just below.
+                        storedRotate = AUTO;
+                        prefs.edit().putInt("rotate", AUTO).apply();
+                    }
+                    String zone = java.util.TimeZone.getDefault().getID();
+                    String name = Provision.deviceName(this);
+                    prefs.edit()
+                            .putString("syncedName", Provision.syncName(files, name,
+                                    prefs.getString("syncedName", "")))
+                            .putString("syncedTimeZone", Provision.syncTimeZone(files, zone,
+                                    prefs.getString("syncedTimeZone", "")))
+                            .apply();
+                } catch (Exception e) {
+                    Log.w(TAG, "frame.json sync: " + e);
                 }
                 ProcessBuilder pb = new ProcessBuilder(runtimePath());
                 // The runtime's own relative paths (./state, ./assets, a scene's
@@ -343,6 +390,12 @@ public class MainActivity extends Activity {
                 pb.redirectErrorStream(true);
                 Process started = pb.start();
                 runtime = started;
+                if (!running) {
+                    // Another instance took the frame while this one was
+                    // spawning: its runtime is not ours to leave behind.
+                    stopRuntime();
+                    return;
+                }
                 new Thread(() -> pumpRuntime(started), "frame-log").start();
                 Log.i(TAG, "runtime pid " + runtimePid() + ", fd " + frameFd);
             } catch (Exception e) {
@@ -444,6 +497,16 @@ public class MainActivity extends Activity {
         new File(files, "assets").mkdirs();
         // The default scene's first picture (src/scenes/default.nim).
         extract("frameos/bird.png", new File(files, "assets/bird.png"));
+        // A new frame's own scene (hint/scenes.json beside this source): the
+        // first screen, written before the runtime's first start. A frame that
+        // already has a scene set (a plane pushed one) is left alone.
+        File scenes = new File(files, "boot/scenes.json");
+        // The hint is this app's own scene: a new APK replaces it, so a fix to
+        // its words or sizes reaches a frame that already has it. A scene set a
+        // plane pushed another id, and is left alone.
+        if (!scenes.isFile() || Provision.isHintScene(files)) {
+            extract("frameos/scenes.json", scenes);
+        }
         try (java.io.FileOutputStream out = new java.io.FileOutputStream(stamp)) {
             out.write(version.getBytes("UTF-8"));
         } catch (Exception e) {
@@ -639,6 +702,51 @@ public class MainActivity extends Activity {
         }
     }
 
+    // The device's zone can change while the frame runs (Settings, a network
+    // time zone). The frame's clock follows at once, unless the zone on the
+    // frame is one a person set: `Provision.follows` says which.
+    private final android.content.BroadcastReceiver timeZoneChanged =
+            new android.content.BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            String zone = intent == null ? null : intent.getStringExtra(Intent.EXTRA_TIMEZONE);
+            if (zone == null || zone.trim().isEmpty()) zone = java.util.TimeZone.getDefault().getID();
+            applyDeviceTimeZone(zone.trim());
+        }
+    };
+
+    // One instance owns the frame: its runtime, its ashmem and the two sockets
+    // it serves. A relaunch (a new Home task, Android starting this activity
+    // again) makes a second instance while the first is still alive, and two
+    // of them each counted two runtimes, each killed the other's and only one
+    // could bind @frameos-input — the frame sat black in a restart loop
+    // (2026-12-03). The newest instance takes the frame; the one before it
+    // lets go before the new one binds anything.
+    private static MainActivity owner;
+    private static final Object ownerLock = new Object();
+
+    /** The newest instance takes the frame; the one before it lets go. */
+    private void takeOverFrame() {
+        MainActivity previous;
+        synchronized (ownerLock) {
+            previous = owner;
+            owner = this;
+        }
+        if (previous != null && previous != this) previous.retire();
+    }
+
+    /** Stop what only the frame's one instance may run. */
+    private void retire() {
+        Log.i(TAG, "another instance took the frame");
+        running = false;
+        if (nightHandler != null) nightHandler.removeCallbacks(nightTask);
+        stopRuntime();
+        try { if (server != null) server.close(); } catch (Exception ignored) { }
+        try { if (inputSocket != null) inputSocket.close(); } catch (Exception ignored) { }
+        try { if (shmServer != null) shmServer.close(); } catch (Exception ignored) { }
+        if (orientation != null) orientation.disable();
+        if (sensorManager != null) sensorManager.unregisterListener(gravityListener);
+    }
+
     @Override protected void onResume() {
         super.onResume();
         // A window boundary may have passed while the frame was away.
@@ -658,6 +766,32 @@ public class MainActivity extends Activity {
     }
 
     // ---------------------------------------------------------- the network
+
+    /**
+     * A device zone change under a running frame: frame.json is left to the
+     * runtime, which owns it; the change goes through its own admin API, so the
+     * frame applies it without a restart. Nothing happens for a zone a person
+     * set on the frame, and nothing when the runtime is not up yet: the next
+     * start's sync writes it.
+     */
+    private void applyDeviceTimeZone(String zone) {
+        if (zone.isEmpty()) return;
+        new Thread(() -> {
+            try {
+                String last = prefs.getString("syncedTimeZone", "");
+                String current = Provision.timeZone(getFilesDir());
+                if (current.equals(zone)) return;
+                if (!Provision.follows(current, last)) return;
+                int code = postFrame("", "{\"timezone\":\"" + jsonEscape(zone) + "\"}");
+                if (code == 200) {
+                    prefs.edit().putString("syncedTimeZone", zone).apply();
+                    Log.i(TAG, "time zone " + zone + " applied");
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "time zone " + zone + ": " + e);
+            }
+        }, "frame-zone").start();
+    }
 
     /** What the panel says about the network: SSID and address, or nothing. */
     String networkState() {
@@ -780,15 +914,14 @@ public class MainActivity extends Activity {
      * of lines.
      */
     private void serveShm() {
-        LocalServerSocket server;
         try {
-            server = new LocalServerSocket(SHM_SOCKET);
+            shmServer = new LocalServerSocket(SHM_SOCKET);
         } catch (Exception e) {
             Log.w(TAG, "no shm socket: " + e);
             return;
         }
         while (running) {
-            try (LocalSocket peer = server.accept()) {
+            try (LocalSocket peer = shmServer.accept()) {
                 if (frameFd < 0) continue;
                 FileDescriptor fd = (FileDescriptor) LocalSocket.class
                         .getMethod("getFileDescriptor").invoke(peer);
@@ -845,7 +978,11 @@ public class MainActivity extends Activity {
                         reloadStartedMs = 0;
                     }
                 }
+                boolean turned = rot != rotate;
                 rotate = rot;
+                if (turned && panel != null && panel.getVisibility() == View.VISIBLE) {
+                    view.post(this::applyPanelRotation);
+                }
                 int slot = slotSeq & 1;
                 long slotBytes = (long) width * height * 2;
                 ByteBuffer slice = map.duplicate().order(ByteOrder.LITTLE_ENDIAN);
@@ -883,8 +1020,13 @@ public class MainActivity extends Activity {
             }
             long now = System.currentTimeMillis();
             if (now - lastReport >= 1000) {
+                int shown = lastSlot >= 0 ? lastSlot : newest;
+                int bw = shown >= 0 && slots[shown] != null ? slots[shown].getWidth() : 0;
+                int bh = shown >= 0 && slots[shown] != null ? slots[shown].getHeight() : 0;
                 Log.i(TAG, "fps=" + frames + " touch=" + (out != null)
-                        + " rotate=" + rotate + " device=" + deviceRotate);
+                        + " rotate=" + rotate + " device=" + deviceRotate
+                        + " slot=" + (shown >= 0 ? slotRotate[shown] : -1)
+                        + " bitmap=" + bw + "x" + bh);
                 lastFps = frames;
                 frames = 0;
                 lastReport = now;
@@ -1059,7 +1201,7 @@ public class MainActivity extends Activity {
             int w = frame.getWidth(), h = frame.getHeight();
             canvas.drawColor(Color.BLACK);
             int cw = canvas.getWidth(), ch = canvas.getHeight();
-            int deg = host.frameRotate(slot) % 360;
+            int deg = displayRotate(w, h, cw, ch, host.frameRotate(slot));
             // The picture is the scene as it was drawn; the app turns it into
             // the panel. 90 and 270 swap the drawn dimensions, so after the
             // turn it covers the window exactly. Scale both ways: a scene
@@ -1251,8 +1393,8 @@ public class MainActivity extends Activity {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             cancelHold();
-            if (event.getPointerCount() != 1 || event.getX() >= ADMIN_CORNER
-                    || event.getY() >= ADMIN_CORNER) return false;
+            if (event.getPointerCount() != 1
+                    || !inPanelCorner(event.getX(), event.getY())) return false;
             holdX = event.getX();
             holdY = event.getY();
             holdTask = this::togglePanel;
@@ -1288,9 +1430,30 @@ public class MainActivity extends Activity {
     }
 
     void showPanel() {
+        applyPanelRotation();
         panel.refresh();
         panel.setVisibility(View.VISIBLE);
         refreshCloudStatus();
+    }
+
+    /**
+     * The panel is read standing where the frame hangs, so it is turned with the
+     * picture: laid out in the panel's own portrait room (its sides swapped)
+     * and turned about its centre, which puts its box back on the window. The
+     * surface, the runtime and the picture's canvas are untouched — only the
+     * settings are drawn turned, and every button still takes its taps through
+     * the same turn.
+     */
+    private void applyPanelRotation() {
+        int cw = view.getWidth(), ch = view.getHeight();
+        if (panel == null || cw == 0 || ch == 0) return;
+        // The content's own turn: what the runtime packed it at, plus what
+        // Frame.onDraw turns it by. The panel reads like the picture.
+        int deg = panelTurn(cw, ch);
+        boolean turned = deg == 90 || deg == 270;
+        panel.setLayoutParams(new FrameLayout.LayoutParams(
+                turned ? ch : cw, turned ? cw : ch, Gravity.CENTER));
+        panel.setRotation(deg);
     }
 
     void hidePanel() {
@@ -1298,6 +1461,144 @@ public class MainActivity extends Activity {
     }
 
     int storedRotation() { return storedRotate; }
+
+    /**
+     * The box the picture is drawn into before the turn — scale, left, top —
+     * exactly as Frame.onDraw lays it out. The picture's own top-left corner is
+     * (left, top) in the unrotated canvas.
+     */
+    float[] pictureBox(int cw, int ch) {
+        int deg = (shownRotate() % 360 + 360) % 360;
+        // The bitmap on the screen, not the size the header last named: the
+        // two lag each other by a frame or a reload (2026-12-03).
+        // The bitmap on the screen, else the window it fills: the header's size
+        // is the scene's, not the picture's, and a picture that changed size
+        // leaves the slot unset for a moment (the Moto's turn, 2026-12-03).
+        Bitmap shown = bitmapShown();
+        int w = Math.max(1, shown != null ? shown.getWidth() : cw);
+        int h = Math.max(1, shown != null ? shown.getHeight() : ch);
+        int iw = (deg == 90 || deg == 270) ? h : w;
+        int ih = (deg == 90 || deg == 270) ? w : h;
+        float scale = Math.min(cw / (float) iw, ch / (float) ih);
+        return new float[]{scale, (cw - w * scale) / 2f, (ch - h * scale) / 2f};
+    }
+
+    /**
+     * The turn that puts a picture into a window: its own sides decide whether
+     * one is needed, the angle asked for says which way. A header can name an
+     * angle the picture it packed no longer has (a canvas that changed at boot
+     * left the Moto's picture un-turned in a portrait window: a band with black
+     * bars above and below, 2026-12-03), so the pixels have the last word.
+     */
+    static int displayRotate(int w, int h, int cw, int ch, int asked) {
+        int deg = ((asked % 360) + 360) % 360;
+        boolean pictureWide = w >= h, windowWide = cw >= ch;
+        if (pictureWide == windowWide) return deg == 180 ? 180 : 0;
+        return deg == 270 ? 270 : 90;
+    }
+
+    /**
+     * The turn of the picture on the screen now: a slot's own, not the newest
+     * header's — after a reload the header can still say the old angle while
+     * the picture it drew is turned (a frame.json rotate saved at start).
+     */
+    int shownRotate() {
+        int slot = lastSlot >= 0 ? lastSlot : newest;
+        int deg = slot >= 0 ? slotRotate[slot] : 0;
+        return (deg % 360 + 360) % 360;
+    }
+
+    /**
+     * The angle the scene was packed at: the one this app asked the runtime
+     * for. The bitmap is canvas-sized with its content turned, so the
+     * picture's own top-left sits at the bitmap corner this angle names.
+     */
+    int packRotate() {
+        int deg = deviceRotate >= 0 ? deviceRotate : rotate;
+        return (deg % 360 + 360) % 360;
+    }
+
+    /**
+     * A touch in the picture's top-left corner: the corner a person sees, which
+     * is the panel's own only while the picture is unturned. The turn is about
+     * the window's centre, as Frame.onDraw turns the picture.
+     */
+    private boolean inPanelCorner(float x, float y) {
+        float[] zone = cornerZone(view.getWidth(), view.getHeight());
+        boolean inside = zone[2] > zone[0] && x >= zone[0] && x <= zone[2]
+                && y >= zone[1] && y <= zone[3];
+        return inside;
+    }
+
+    /**
+     * The corner that takes a hold, in window pixels: the first screen's own
+     * top-left, wherever the picture put it. The scene's corner sits at the
+     * bitmap corner its pack angle names, and the bitmap itself is turned by
+     * the angle Frame.onDraw draws it with, so both are applied — a band that
+     * ignored one of them missed the box the scene drew (2026-12-03).
+     */
+    float[] cornerZone(int cw, int ch) {
+        if (cw == 0 || ch == 0) return new float[]{0, 0, 0, 0};
+        float[] box = pictureBox(cw, ch);
+        float scale = box[0], left = box[1], top = box[2];
+        Bitmap shown = bitmapShown();
+        int bw = shown != null ? shown.getWidth() : cw;
+        int bh = shown != null ? shown.getHeight() : ch;
+        int drawTurn = displayRotate(bw, bh, cw, ch, shownRotate());
+        // A bitmap whose sides stand like the window's arrived already packed,
+        // turn inside it; one that stands the other way is the scene's own
+        // space and the app turns it.
+        int pack = ((bw >= bh) == (cw >= ch)) ? packRotate() : 0;
+        boolean packed = pack == 90 || pack == 270;
+        int sceneW = packed ? bh : bw, sceneH = packed ? bw : bh;
+        float side = Math.min(sceneW, sceneH) * CORNER_SHARE;
+
+        float x0, y0, x1, y1;
+        switch (pack) {
+            case 90:  x0 = bw - side; y0 = 0;      x1 = bw; y1 = side; break;
+            case 180: x0 = bw - side; y0 = bh - side; x1 = bw; y1 = bh; break;
+            case 270: x0 = 0; y0 = bh - side; x1 = side; y1 = bh; break;
+            default:  x0 = 0; y0 = 0; x1 = side; y1 = side;
+        }
+        double rad = Math.toRadians(drawTurn);
+        double cos = Math.cos(rad), sin = Math.sin(rad);
+        float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE;
+        float maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+        float[] xs = {x0, x1, x1, x0}, ys = {y0, y0, y1, y1};
+        for (int i = 0; i < 4; i++) {
+            float ux = left + xs[i] * scale, uy = top + ys[i] * scale;
+            float dx = ux - cw / 2f, dy = uy - ch / 2f;
+            float wx = (float) (dx * cos - dy * sin) + cw / 2f;
+            float wy = (float) (dx * sin + dy * cos) + ch / 2f;
+            minX = Math.min(minX, wx); maxX = Math.max(maxX, wx);
+            minY = Math.min(minY, wy); maxY = Math.max(maxY, wy);
+        }
+        return new float[]{minX, minY, maxX, maxY};
+    }
+
+    /** The panel's own turn: what turns the picture's content in the window. */
+    private int panelTurn(int cw, int ch) {
+        Bitmap shown = bitmapShown();
+        int bw = shown != null ? shown.getWidth() : cw;
+        int bh = shown != null ? shown.getHeight() : ch;
+        int drawTurn = displayRotate(bw, bh, cw, ch, shownRotate());
+        int pack = ((bw >= bh) == (cw >= ch)) ? packRotate() : 0;
+        return (pack + drawTurn) % 360;
+    }
+
+    private Bitmap bitmapShown() {
+        int slot = lastSlot >= 0 ? lastSlot : newest;
+        return slot >= 0 ? slots[slot] : null;
+    }
+
+    private int dp(float value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    /** The corner box: a share of the picture's shorter side. The first
+     * screen's own app (hint/scenes.json) computes the same share. */
+    static final float CORNER_SHARE = 0.40f;
+
 
     float brightness() { return prefs.getFloat("brightness", 0.8f); }
 
@@ -1319,6 +1620,8 @@ public class MainActivity extends Activity {
         } else if (orientation != null && orientation.canDetectOrientation()) {
             orientation.enable();
         }
+        // The panel is read the way the picture stands: turning one turns it.
+        applyPanelRotation();
         panel.refresh();
     }
 
@@ -1392,11 +1695,27 @@ public class MainActivity extends Activity {
      * the 800 on a frame that shows one) and the scene would be a strip.
      */
     private int panelWidth() {
-        return Math.max(1, realSize().x);
+        return Math.max(1, naturalSize().x);
     }
 
     private int panelHeight() {
-        return Math.max(1, realSize().y);
+        return Math.max(1, naturalSize().y);
+    }
+
+
+    /**
+     * The panel as the device holds it when nothing turns the window: a phone
+     * is portrait even while this activity is landscape, and a frame is the
+     * side it was built. The scene's canvas is this, so the picture fills the
+     * window without a turn of its own.
+     */
+    private android.graphics.Point naturalSize() {
+        android.graphics.Point size = realSize();
+        int turn = getWindowManager().getDefaultDisplay().getRotation();
+        if (turn == Surface.ROTATION_90 || turn == Surface.ROTATION_270) {
+            return new android.graphics.Point(size.y, size.x);
+        }
+        return size;
     }
 
     private android.graphics.Point realSize() {
@@ -1584,6 +1903,15 @@ public class MainActivity extends Activity {
             }
         }
         return adminPass;
+    }
+
+    /**
+     * The frame's own name, as boot/frame.json keeps it (a Pi has its
+     * hostname): the panel's title, and what a plane calls it. Empty until the
+     * runtime has written the file.
+     */
+    String frameName() {
+        return frameConfig().optString("name", "").trim();
     }
 
     /** boot/frame.json as the runtime wrote it; empty when there is none. */
@@ -1784,6 +2112,7 @@ public class MainActivity extends Activity {
         if (deg == deviceRotate) return;
         deviceRotate = deg;
         Log.i(TAG, "device rotated " + deg);
+        if (panel != null && panel.getVisibility() == View.VISIBLE) applyPanelRotation();
         requestRotate(deg);
     }
 
@@ -1823,6 +2152,13 @@ public class MainActivity extends Activity {
             if (code == 200) {
                 lastRotateMs = System.currentTimeMillis();
                 Log.i(TAG, "rotate " + deg + ": http 200");
+                // A turn is a new canvas, and the runtime keeps the picture it
+                // packed at the old one until something asks for a render: a
+                // scene with an hour-long interval showed the old, sideways
+                // picture that long (the Moto, 2026-12-03).
+                new Thread(() -> {
+                    try { postFrame("/reload", "{}"); } catch (Exception ignored) { }
+                }, "frame-turn-redraw").start();
                 return true;
             }
             reloadStartedMs = 0;
@@ -1935,11 +2271,19 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         running = false;
+        boolean wasOwner;
+        synchronized (ownerLock) {
+            wasOwner = owner == this;
+            if (wasOwner) owner = null;
+        }
+        try { unregisterReceiver(timeZoneChanged); } catch (Exception ignored) { }
         if (nightHandler != null) nightHandler.removeCallbacks(nightTask);
-        if (isFinishing()) stopRuntime();
+        // A retired instance must not stop the runtime the new one runs.
+        if (isFinishing() && wasOwner) stopRuntime();
         if (orientation != null) orientation.disable();
         try { if (out != null) out.close(); } catch (Exception ignored) { }
         try { if (server != null) server.close(); } catch (Exception ignored) { }
+        try { if (shmServer != null) shmServer.close(); } catch (Exception ignored) { }
         super.onDestroy();
     }
 }

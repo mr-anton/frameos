@@ -1,0 +1,92 @@
+[
+  {
+    "id": "frameos-android-hint",
+    "name": "Hold the corner",
+    "default": true,
+    "fields": [],
+    "settings": {
+      "category": "FrameOS",
+      "backgroundColor": "#0B0B0D",
+      "refreshInterval": 3600,
+      "execution": "interpreted",
+      "icon": "M4,4H10V6H6V10H4V4M20,4V10H18V6H14V4H20M4,20V14H6V18H10V20H4M20,20H14V18H18V14H20V20Z"
+    },
+    "nodes": [
+      {
+        "id": "render",
+        "type": "event",
+        "data": {
+          "keyword": "render"
+        },
+        "position": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      {
+        "id": "hint",
+        "type": "app",
+        "data": {
+          "keyword": "cornerHint",
+          "config": {}
+        },
+        "position": {
+          "x": 0,
+          "y": 160
+        }
+      },
+      {
+        "id": "paint",
+        "type": "app",
+        "data": {
+          "keyword": "render/image",
+          "config": {
+            "placement": "stretch",
+            "blendMode": "normal"
+          }
+        },
+        "position": {
+          "x": 0,
+          "y": 320
+        }
+      }
+    ],
+    "edges": [
+      {
+        "id": "e1",
+        "type": "appNodeEdge",
+        "source": "render",
+        "target": "paint",
+        "sourceHandle": "next",
+        "targetHandle": "prev"
+      },
+      {
+        "id": "e2",
+        "type": "codeNodeEdge",
+        "source": "hint",
+        "target": "paint",
+        "sourceHandle": "fieldOutput",
+        "targetHandle": "fieldInput/image"
+      }
+    ],
+    "apps": {
+      "cornerHint": {
+        "name": "Hold the corner",
+        "category": "ui",
+        "description": "The first screen's corner box.",
+        "version": "1.0.0",
+        "fields": [],
+        "output": [
+          {
+            "name": "image",
+            "type": "image"
+          }
+        ],
+        "sources": {
+          "config.json": "{\n  \"name\": \"Hold the corner\",\n  \"category\": \"ui\",\n  \"description\": \"The first screen's corner box.\",\n  \"version\": \"1.0.0\",\n  \"fields\": [],\n  \"output\": [{ \"name\": \"image\", \"type\": \"image\" }]\n}\n",
+          "app.jsx": "export function get(app, context) {\n  const w = (context && context.imageWidth) || app.frame.width\n  const h = (context && context.imageHeight) || app.frame.height\n  const side = Math.round(Math.min(w, h) * 0.4)\n  const pad = Math.round(side * 0.08)\n  return (\n    <div className={`relative w-[${w}px] h-[${h}px]`}>\n      <div\n        className={`absolute left-0 top-0 w-[${side}px] h-[${side}px] rounded-br-[${Math.round(side * 0.12)}px] p-[${pad}px] bg-slate-800`}\n      >\n        <div className={`text-white font-bold text-[${Math.round(side * 0.075)}px]`}>Hold a finger here</div>\n        <div className={`text-gray-400 text-[${Math.round(side * 0.07)}px] mt-[${Math.round(side * 0.03)}px]`}>to open the panel</div>\n      </div>\n    </div>\n  )\n}\n"
+        }
+      }
+    }
+  }
+]

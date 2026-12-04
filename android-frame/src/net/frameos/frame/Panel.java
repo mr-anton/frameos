@@ -7,6 +7,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.ImageView;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -14,16 +15,16 @@ import android.widget.TextView;
 
 /**
  * The panel's own settings, drawn over the picture: what the Android side
- * knows and the runtime does not. It is opened and closed by a four-finger
- * tap (see MainActivity.adminGesture), and by nothing else, so a scene never
- * shows a way into it.
+ * knows and the runtime does not. It is opened and closed by a finger held in
+ * the top-left corner (see MainActivity.adminGesture), and by nothing else, so
+ * a scene never shows a way into it.
  *
  * Only the settings the app owns live here. The runtime's own frame page
  * (rotation, scale, Wi-Fi, restart) is built for a Linux frame and is not
  * reachable on Android; the two actions that still make sense here go
  * through the runtime's frame API on localhost.
  */
-final class Panel extends ScrollView {
+final class Panel extends FrameLayout {
     private static final int ACCENT = 0xFF2F6FEB;
     private static final int BUTTON = 0xFF2A2A2E;
     private static final int TEXT = 0xFFECECEC;
@@ -48,11 +49,22 @@ final class Panel extends ScrollView {
     private final TextView cloud;
     private final Button cloudButton;
     private final Button unlinkButton;
+    private final TextView title;
     private final ImageView qr;
 
     private long cloudRetryMs;
     private final Runnable tick = new Runnable() {
         @Override public void run() {
+            // The name arrives with the first frame.json, and so do the access
+            // key and the QR. A QR fetch that failed while the runtime was
+            // still coming up (a first start saves the rotation once, and that
+            // reload closes the door just then) is tried again.
+            updateName();
+            String link = host.frameUrl();
+            boolean newLink = !link.equals(shownLink);
+            boolean noQr = !link.isEmpty() && qr.getVisibility() != View.VISIBLE
+                    && System.currentTimeMillis() - qrAttemptMs > 4000;
+            if (newLink || noQr) refresh();
             diagnostics.setText(host.diagnostics());
             // The runtime may still be starting when the first-run panel opens.
             String state = cloud.getText().toString();
@@ -64,27 +76,46 @@ final class Panel extends ScrollView {
             postDelayed(this, 1000);
         }
     };
+    private String shownLink = "";
+    private long qrAttemptMs;
 
     Panel(MainActivity host) {
         super(host);
         this.host = host;
         setBackgroundColor(0xF2000000);
-        setFillViewport(true);
 
-        LinearLayout body = new LinearLayout(host);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(40), dp(24), dp(40), dp(24));
-        addView(body, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // The header stays where it is while the settings scroll under it: a
+        // QR that arrives a second after the panel opened must not move the
+        // button a finger is already on.
+        LinearLayout column = new LinearLayout(host);
+        column.setOrientation(LinearLayout.VERTICAL);
+        addView(column, new LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
         LinearLayout header = row();
-        TextView title = text("Panel", 26, TEXT);
+        header.setPadding(dp(40), dp(24), dp(40), dp(8));
+        // The frame's own name (frame.json's), not "Panel": two frames on one
+        // network are told apart by what they show here.
+        title = text("Panel", 26, TEXT);
         title.setTypeface(null, Typeface.BOLD);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         header.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         Button done = button("Done", v -> host.hidePanel());
         done.setLayoutParams(new LinearLayout.LayoutParams(dp(140), LinearLayout.LayoutParams.WRAP_CONTENT));
         header.addView(done);
-        body.addView(header);
+        column.addView(header, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout body = new LinearLayout(host);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(40), dp(0), dp(40), dp(24));
+        ScrollView scroll = new ScrollView(host);
+        scroll.setFillViewport(true);
+        scroll.addView(body, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        column.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
         body.addView(text("Hold a finger in the top-left corner to open and close this panel. The picture keeps running behind it.",
                 14, MUTED));
@@ -176,7 +207,9 @@ final class Panel extends ScrollView {
 
     /** Puts the controls where the app's own state is, then refreshes the status. */
     void refresh() {
+        updateName();
         String link = host.frameUrl();
+        shownLink = link;
         credentials.setText("Page: " + (link.isEmpty() ? "(no address yet)" : link)
                 + "\nAdmin: " + MainActivity.ADMIN_USER + " / " + host.adminPassword());
         qr.setImageBitmap(null);
@@ -184,6 +217,7 @@ final class Panel extends ScrollView {
         if (!link.isEmpty()) {
             // The runtime draws it; the request is a network call to this
             // device's own server, so it does not run on the UI thread.
+            qrAttemptMs = System.currentTimeMillis();
             new Thread(() -> {
                 android.graphics.Bitmap bitmap = host.frameQr(link);
                 host.runOnUiThread(() -> {
@@ -232,6 +266,13 @@ final class Panel extends ScrollView {
         if (changed != this) return;
         removeCallbacks(tick);
         if (visibility == View.VISIBLE) post(tick);
+    }
+
+    /** The header carries the frame's name once frame.json has one. */
+    private void updateName() {
+        String name = host.frameName();
+        String text = name.isEmpty() ? "Panel" : name;
+        if (!text.contentEquals(title.getText())) title.setText(text);
     }
 
     /** A bar picking an hour of the day, with the label saying which. */

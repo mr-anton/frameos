@@ -69,6 +69,9 @@ mkdir -p out/assets/frameos
 # "./assets/bird.png"); the release ships it in /srv/assets. It is the only
 # asset left: OpenSSL is in lib/<abi>/ now.
 cp ../e2e/assets/bird.png out/assets/frameos/bird.png
+# The frame's own first scene (hint/scenes.json): the picture a new frame
+# shows, written into boot/ before the runtime ever starts.
+cp hint/scenes.json out/assets/frameos/scenes.json
 # One drawable: the launcher icon. aapt2 compiles the still resources, then
 # links them into the APK.
 "$BT/aapt2" compile --dir res -o out/res.zip
