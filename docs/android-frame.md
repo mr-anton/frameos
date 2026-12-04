@@ -282,9 +282,15 @@ built-in `system/index` (frame URL, address, network, link state), and the cloud
 link is the runtime's own device flow (`cloud/device_flow.nim`: a user code and
 a QR drawn on the panel, started from the frame's portal page or the admin
 `POST /api/cloud/connect`) or a claim code typed on the portal
-(`claimToken`). The app adds **no** pairing screen and no link button of its
-own: it only gives the runtime its network, and the panel keeps the one
-shortcut that needs a keyboard Android provides — Wi-Fi settings.
+(`claimToken`). The panel's **Cloud** row starts that same device flow through
+the runtime's admin API, asking for `frame:managed` (a plain link is an account
+link, not a frame). It says **Not linked**, **Linked** or **Managed from
+FrameOS Cloud**, offers Link to cloud only when the frame is not managed, and
+Unlink from cloud (asked twice) once it is linked; the app adds no pairing
+screen of its own — the code and QR are the runtime's, and the panel closes so
+they show. It only
+gives the runtime its network, and the panel keeps the one shortcut that needs
+a keyboard Android provides — Wi-Fi settings.
 
 ### The panel's own settings
 
@@ -300,8 +306,8 @@ The sheet holds what only the Android side knows: orientation (Auto, the
 accelerometer as before, or a fixed `rotate` for a frame hung on its side),
 brightness, night dimming, keep-awake, a status line (scene size, rotate, fps,
 input, age of the last frame), the frame page's link with its access key, the
-admin login and a QR of that link (the runtime draws it), Redraw and Restart
-FrameOS through the runtime's
+admin login and a QR of that link (the runtime draws it), Link to cloud,
+Redraw and Restart FrameOS through the runtime's
 frame API on localhost, Android settings, and Leave the frame (Settings >
 Home: the app is the home screen, so this is the way out). It is all kept in
 the app's `SharedPreferences`; a fixed rotation is also saved as frame.json's

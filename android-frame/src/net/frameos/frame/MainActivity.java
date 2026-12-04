@@ -153,6 +153,7 @@ public class MainActivity extends Activity {
     private Runnable rotateRunnable;
     private volatile int pendingRotate = -1;
     private volatile String sessionCookie;
+    private volatile boolean cloudStatusBusy;
     private final Object rotateLock = new Object();
     private volatile int retrySeconds = 3;
     // Back twice in a row leaves the app when it is not the home screen.
@@ -1289,6 +1290,7 @@ public class MainActivity extends Activity {
     void showPanel() {
         panel.refresh();
         panel.setVisibility(View.VISIBLE);
+        refreshCloudStatus();
     }
 
     void hidePanel() {
@@ -1427,6 +1429,142 @@ public class MainActivity extends Activity {
 
     void redraw() {
         runtimeAction("/reload", "Redraw");
+    }
+
+    /**
+     * The panel's "Link to cloud": the runtime's own device flow, started
+     * through its admin API. The code and QR are drawn over the picture
+     * (runner.nim), so the panel closes once the flow is running; the cloud
+     * claims the frame when the code is approved in the account.
+     */
+    void linkCloud() {
+        new Thread(() -> {
+            String note;
+            boolean awaiting = false;
+            try {
+                String cookie = sessionCookie;
+                if (cookie == null) cookie = adminLogin();
+                if (cookie == null) {
+                    note = "Cloud link failed: the frame is still starting";
+                } else {
+                    sessionCookie = cookie;
+                    JSONObject cloud = new JSONObject(
+                            get("http://127.0.0.1:8787/api/cloud/status", cookie));
+                    boolean connected = "connected".equals(cloud.optString("status"));
+                    boolean managed = false;
+                    JSONObject link = cloud.optJSONObject("link");
+                    JSONArray scopes = link == null ? null : link.optJSONArray("scopes");
+                    if (scopes != null) {
+                        for (int i = 0; i < scopes.length(); i++) {
+                            if ("frame:managed".equals(scopes.optString(i))) managed = true;
+                        }
+                    }
+                    if (connected && managed) {
+                        int code = post("http://127.0.0.1:8787/api/cloud/managed",
+                                "{\"enabled\":true}", cookie);
+                        note = code == 200 ? "Managed from FrameOS Cloud"
+                                : "Cloud link failed: http " + code;
+                    } else {
+                        // A plain link is an account link, not a frame: the cloud
+                        // has no frame row to show until it holds frame:managed.
+                        if (connected) {
+                            post("http://127.0.0.1:8787/api/cloud/disconnect", "{}", cookie);
+                        }
+                        int code = post("http://127.0.0.1:8787/api/cloud/connect",
+                                "{\"scopes\":[\"frame:managed\"]}", cookie);
+                        if (code == 401) sessionCookie = null;
+                        awaiting = code == 200;
+                        note = awaiting ? "Approve the code on the frame"
+                                : "Cloud link failed: http " + code;
+                    }
+                }
+            } catch (Exception e) {
+                note = "Cloud link failed: " + e;
+            }
+            final String message = note;
+            final boolean linked = awaiting;
+            refreshCloudStatus();
+            runOnUiThread(() -> {
+                if (linked) hidePanel();
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            });
+        }, "cloud-link").start();
+    }
+
+    /** The panel's Cloud row: the link's state and the one action it allows. */
+    void refreshCloudStatus() {
+        if (cloudStatusBusy) return;
+        cloudStatusBusy = true;
+        new Thread(() -> {
+            String line;
+            String action;
+            boolean canUnlink = false;
+            try {
+                String cookie = sessionCookie;
+                if (cookie == null) cookie = adminLogin();
+                if (cookie == null) {
+                    line = "FrameOS is starting…";
+                    action = "";
+                } else {
+                    sessionCookie = cookie;
+                    JSONObject cloud = new JSONObject(
+                            get("http://127.0.0.1:8787/api/cloud/status", cookie));
+                    String status = cloud.optString("status", "disconnected");
+                    if (cloud.optBoolean("backend_managed", false)) {
+                        line = "Managed by a self-hosted backend";
+                        action = "";
+                    } else if ("connecting".equals(status)) {
+                        line = "Waiting for the code to be approved";
+                        action = "";
+                    } else if ("connected".equals(status)
+                            && "managed".equals(cloud.optString("mode", ""))) {
+                        line = "Managed from FrameOS Cloud";
+                        action = "";
+                        canUnlink = true;
+                    } else if ("connected".equals(status)) {
+                        line = "Linked to FrameOS Cloud";
+                        action = "Manage from cloud";
+                        canUnlink = true;
+                    } else {
+                        line = "Not linked to FrameOS Cloud";
+                        action = "Link to cloud";
+                    }
+                }
+            } catch (Exception e) {
+                line = "Cloud status unavailable";
+                action = "Link to cloud";
+            }
+            cloudStatusBusy = false;
+            final String message = line;
+            final String label = action;
+            final boolean unlinkable = canUnlink;
+            runOnUiThread(() -> panel.cloudUpdated(message, label, unlinkable));
+        }, "cloud-status").start();
+    }
+
+    /** The panel's Unlink, after its confirmation: leave the cloud altogether. */
+    void unlinkCloud() {
+        new Thread(() -> {
+            String note;
+            try {
+                String cookie = sessionCookie;
+                if (cookie == null) cookie = adminLogin();
+                if (cookie == null) {
+                    note = "Unlink failed: the frame is still starting";
+                } else {
+                    sessionCookie = cookie;
+                    int code = post("http://127.0.0.1:8787/api/cloud/disconnect", "{}", cookie);
+                    if (code == 401) sessionCookie = null;
+                    note = code == 200 ? "Unlinked from FrameOS Cloud"
+                            : "Unlink failed: http " + code;
+                }
+            } catch (Exception e) {
+                note = "Unlink failed: " + e;
+            }
+            refreshCloudStatus();
+            final String message = note;
+            runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
+        }, "cloud-unlink").start();
     }
 
     /**

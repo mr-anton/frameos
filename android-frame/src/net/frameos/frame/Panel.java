@@ -45,11 +45,22 @@ final class Panel extends ScrollView {
     private final TextView nightFromText, nightToText;
     private final TextView diagnostics;
     private final TextView credentials;
+    private final TextView cloud;
+    private final Button cloudButton;
+    private final Button unlinkButton;
     private final ImageView qr;
 
+    private long cloudRetryMs;
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             diagnostics.setText(host.diagnostics());
+            // The runtime may still be starting when the first-run panel opens.
+            String state = cloud.getText().toString();
+            if ((state.startsWith("FrameOS is starting") || state.startsWith("Cloud status unavailable"))
+                    && System.currentTimeMillis() - cloudRetryMs > 3000) {
+                cloudRetryMs = System.currentTimeMillis();
+                host.refreshCloudStatus();
+            }
             postDelayed(this, 1000);
         }
     };
@@ -122,6 +133,17 @@ final class Panel extends ScrollView {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         body.addView(keepOn);
 
+        body.addView(text("Cloud", 18, TEXT));
+        cloud = text("Checking FrameOS Cloud…", 14, MUTED);
+        body.addView(cloud);
+        cloudButton = button("Link to cloud", v -> host.linkCloud());
+        unlinkButton = button("Unlink from cloud", v -> confirmUnlink());
+        unlinkButton.setVisibility(View.GONE);
+        LinearLayout cloudActions = row();
+        cloudActions.addView(cloudButton);
+        cloudActions.addView(unlinkButton);
+        body.addView(cloudActions);
+
         body.addView(text("Sign in", 18, TEXT));
         body.addView(text("The frame page and its scene API ask for the key below. The admin login opens the frame page's own settings.",
                 13, MUTED));
@@ -184,6 +206,25 @@ final class Panel extends ScrollView {
         keepOn.setText("Keep the screen on: " + (host.keepOn() ? "On" : "Off"));
         keepOn.setBackground(background(host.keepOn() ? ACCENT : BUTTON));
         diagnostics.setText(host.diagnostics());
+    }
+
+    /** The cloud row: what the link is, and the actions it still allows. */
+    void cloudUpdated(String line, String action, boolean canUnlink) {
+        cloud.setText(line);
+        cloudButton.setVisibility(action.isEmpty() ? View.GONE : View.VISIBLE);
+        if (!action.isEmpty()) cloudButton.setText(action);
+        unlinkButton.setVisibility(canUnlink ? View.VISIBLE : View.GONE);
+    }
+
+    /** Unlink is asked twice: the frame stops taking the cloud's scenes. */
+    private void confirmUnlink() {
+        new android.app.AlertDialog.Builder(host)
+                .setTitle("Unlink from FrameOS Cloud?")
+                .setMessage("The frame stops receiving scenes and settings from the cloud. "
+                        + "Its scenes and local settings stay on the frame.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Unlink", (dialog, which) -> host.unlinkCloud())
+                .show();
     }
 
     @Override protected void onVisibilityChanged(View changed, int visibility) {
