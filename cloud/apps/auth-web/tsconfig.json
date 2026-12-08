@@ -35,6 +35,8 @@
     // Mounts the real frameLogic and framesModel (the form after a
     // broadcast row): the same import graph as the one above.
     "src/test/shared-spa/frame-form-after-broadcast.test.ts",
+    // Imports frameLogic's scene comparison: the same import graph.
+    "src/test/shared-spa/scene-save-compares-equal.test.ts",
     // Same story: mounts the real framesModel, whose import graph reaches
     // the legacy workspace components (bare JSX namespace, pre-strict
     // typing). Vitest still runs it; only tsc leaves it out.
@@ -62,11 +64,11 @@
     "src/test/shared-spa/embedded-release-flasher.test.tsx",
     // Same story: the USB board classifier type-imports embeddedUsbLogsModel
     // (noUncheckedIndexedAccess trips on its `connected[0]`), and the
-    // scene-execution corpus runner imports frameDeployUtils, whose graph
-    // reaches the legacy workspace. Vitest still runs both; only tsc leaves
-    // them out.
+    // scene-Nim corpus runner imports frontend/src/utils/sceneApps, whose
+    // SceneApp spreads predate exactOptionalPropertyTypes. Vitest still runs
+    // both; only tsc leaves them out.
     "src/test/shared-spa/usb-board-identity.test.ts",
-    "src/test/shared-spa/scene-execution-fixtures.test.ts",
+    "src/test/shared-spa/scene-nim-fixtures.test.ts",
     // Imports frontend/src/utils/sceneApps, whose SceneApp spreads predate
     // exactOptionalPropertyTypes. Vitest still runs it.
     "src/test/shared-spa/app-list-category.test.ts",
@@ -179,6 +181,9 @@
     "src/test/shared-spa/monaco-paths.test.ts",
     "src/test/shared-spa/app-node-logic.test.ts",
     "src/test/shared-spa/scene-json-logic.test.ts",
+    // Same story: opens every sample that can be one app through
+    // frameLogic's sanitizeScene (docs/scene-apps.md). Vitest still runs it.
+    "src/test/shared-spa/scene-app-editor.test.ts",
     "src/test/shared-spa/select-options.test.ts",
     "src/test/shared-spa/select-missing-value.test.tsx",
     // The store error-code wording (2026-09 review §2), same reason.

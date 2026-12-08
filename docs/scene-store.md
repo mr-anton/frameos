@@ -21,7 +21,7 @@ the next, a slideshow, and New folder.
 | Piece | Where |
 |---|---|
 | The app (its words, its looks, where it is) | the sample's `scenes.json` (`apps.sceneStore`, an `app.tsx`) |
-| What a JS app may ask: `frameos.store()`, `frameos.storeAction()` | `frameos/src/frameos/scene_store_hooks.nim`, bridged in `js_runtime/app_runtime.nim`, declared in `frontend/src/utils/appTypeDeclarations.ts` |
+| What a JS app may ask: `frameos.store()`, `frameos.storeAction()` | `frameos/src/frameos/scene_store_hooks.nim`, bridged in `js_runtime/app_runtime.nim`, described in `docs/frameos-api.json` |
 | The host on a Pi | `frameos/src/frameos/scene_store_linux.nim` (a worker thread) |
 | The host on an ESP32 | `embedded/esp32/main/fos_store.c` (a task of its own), through `frameos/src/embedded/embedded_runtime.nim` |
 | The host in the browser preview (previews only) | `frameos/src/frameos/scene_store_preview.nim`, through `frameos/src/wasm/wasm_main.nim` |
@@ -154,10 +154,12 @@ copy `frontend/src/utils/storeCategories.ts`, the iOS app's
 **Scenes | Layouts**: what a scene is (`settings.isLayout`, `settings.desktop`,
 `settings.devices`),
 never a category it states. The scenes' shelves say what a scene is about:
-Photos, Art & galleries, Video, Clocks & time, Calendars & agendas, Weather, Transit,
+Photos, AI sample images, Video, Clocks & time, Calendars & agendas, Weather, Transit,
 Home & dashboards, Games, Fun & animations, Notes & tools, AI & generative, Demos &
 examples, System (the frame's own apps, only for a scene that names it: the
-classifier never picks it). Video is films and clips played (migration 0086
+classifier never picks it). AI sample images (slug `art`, "Art & galleries"
+until 2026-12-07) is the FrameOS gallery's AI pictures, there to try a frame
+with; the store has no artwork shelf. Video is films and clips played (migration 0086
 moved the video scenes off Photos and Art & galleries; a live camera stays a
 tool), and a frame that plays no video (`without=video`, an ESP32) is not
 offered the shelf at all: a category's `needs` (`storeDeviceCategories`). Transit is
@@ -201,7 +203,10 @@ out what it cannot run (`without=fast` on a slow panel, `linux,video` on an ESP3
 and puts what fits first: `prefer=fast` on a fast panel, `round` on a round
 one, `accelerometer` on a frame with one (`app.frame.accelerometer`; the
 Scene store asks `prefer=round,accelerometer,fast` as it applies, the first
-weighing most). Round and accelerometer rule nothing out: a scene that reads
+weighing most). A scene that states `settings.needs` is taken at its word,
+`video` included: Files plays video on a Pi and lists none on an ESP32, so it
+states its needs without it; `linux` comes from the risk flags whatever a scene
+says. Round and accelerometer rule nothing out: a scene that reads
 the accelerometer plays by touch or keys elsewhere. Touch and keys rule nothing out: the frame's buttons and
 its pages reach any scene. Versions from before the column are read by
 `pnpm --filter @frameos-cloud/auth-web scene:backfill-needs`.

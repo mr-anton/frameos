@@ -522,8 +522,8 @@ proc renderSceneImage*(self: RunnerThread, exportedScene: ExportedScene, scene: 
     self.logger.log(doneLine)
 
 proc noteSceneInit(self: RunnerThread, exportedScene: ExportedScene, sceneId: SceneId) =
-  ## A compiled scene's generated init fires "init" and then "open" itself; an
-  ## interpreted scene's init fires "init" only, and "open" is the runner's.
+  ## A native scene (system/*) is left to its own init; an interpreted
+  ## scene's init fires "init" only, and "open" is the runner's.
   if not (exportedScene of ExportedInterpretedScene) and sceneId notin self.openedByInit:
     self.openedByInit.add(sceneId)
 
@@ -829,6 +829,9 @@ proc startRenderLoop*(self: RunnerThread, maxCycles = -1): Future[void] {.async.
         if driverRetryImage.isNil: none(MonoTime)
         else: some(getMonoTime() + initDuration(milliseconds = int(driverRetrySeconds * 1000)))
       var driverRetryFloor = DRIVER_RETRY_MIN_SECONDS
+      # A driver that keeps asking for the same wait (a display asleep,
+      # looked for every minute) is logged once, not at every look.
+      var driverRetryLoggedSeconds = -1.0
       # The system screens (system/index and friends) print the cloud link
       # status; a frame that just enrolled used to say "standalone" for the
       # rest of the 5-minute interval. Only those scenes wake on a link
@@ -881,9 +884,11 @@ proc startRenderLoop*(self: RunnerThread, maxCycles = -1): Future[void] {.async.
           if againRequest.isSome:
             let againSeconds = nextDriverRetrySeconds(againRequest.get(), driverRetryFloor)
             nextDriverRetryAt = some(getMonoTime() + initDuration(milliseconds = int(againSeconds * 1000)))
-            self.logger.log(%*{"event": "render:driver:retry",
-              "device": self.frameConfig.device,
-              "inSeconds": round(againSeconds, 3)})
+            if againSeconds != driverRetryLoggedSeconds:
+              driverRetryLoggedSeconds = againSeconds
+              self.logger.log(%*{"event": "render:driver:retry",
+                "device": self.frameConfig.device,
+                "inSeconds": round(againSeconds, 3)})
           else:
             # It drew. Stop holding the canvas and give the memory back.
             nextDriverRetryAt = none(MonoTime)
@@ -1314,7 +1319,10 @@ proc startMessageLoop*(self: RunnerThread, maxIterations = -1): Future[void] {.a
       # A worker's answer wakes the loop (js_io.nim); a sleep ending does not.
       let sleepEnds = nextJsAsyncMs()
       await sleepOrWake(if sleepEnds >= 0: min(waitTime, max(sleepEnds, 1)) else: waitTime)
-      if uiTimersPending() or events.inputState.buttonsBusy > 0 or events.inputState.pointersDown > 0:
+      if uiGlideDue():
+        # A box let go whose last picture is drawn: its next now.
+        waitTime = 1
+      elif uiTimersPending() or events.inputState.buttonsBusy > 0 or events.inputState.pointersDown > 0:
         # A key's light to put out, a held key to type again, a key or a
         # finger held to its long press, a tap's double-press window: on time.
         waitTime = min(waitTime, 20)

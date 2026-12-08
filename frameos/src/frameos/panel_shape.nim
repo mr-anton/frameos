@@ -58,12 +58,49 @@ var boardPanelFormat* = 0
   ## canvas to ask, and an ESP32's RGB565 canvas is an LCD's or a 13.3"
   ## color e-paper's on 8 MB. 0: a Pi says by its device.
 
+var boardPanelFast* = false
+  ## A board whose panel is fast in a paper's format: the Waveshare
+  ## ESP32-S3-RLCD-4.2's 1-bit reflective LCD shows a picture as soon as it is
+  ## written, and draws it in black and white as e-paper does. An ESP32 says
+  ## so at init (`fos_display_fast`), a plane's render by the panel it names
+  ## (`frameos_wasm_set_frame`'s `panel`, `panelNameIsFast`).
+
+proc panelNameIsFast*(name: string): bool =
+  ## A panel named for a reflective LCD: the frame's device
+  ## ("rlcd.st7305_400x300", what a backend names) or the firmware's panel
+  ## ("RLCD_ST7305_400x300", what a board reports to the cloud).
+  name.startsWith("rlcd.") or name.startsWith("RLCD_")
+
+var boardPanelPaper* = false
+  ## A board whose panel is paper in an LCD's format: an ESP32-S3 that is a
+  ## USB stick for a display (the firmware's USB_DISK panel, a Samsung EMDX
+  ## behind it) draws in RGB565 and the display puts it on e-paper. An ESP32
+  ## says so at init (`fos_display_paper`), a plane's render by the panel it
+  ## names (`panelNameIsPaper`).
+
+proc panelNameIsPaper*(name: string): bool =
+  ## A panel named for a display that shows a picture in inks whatever its
+  ## picture's format: the USB disk (the frame's device "usb.disk", a Samsung
+  ## EMDX's "samsung.em32dx_usb", what a board reports, "USB_DISK") and the
+  ## Samsung EMDX over the network.
+  name == "usb.disk" or name == "USB_DISK" or name.startsWith("samsung.")
+
+proc panelHandedPictures*(device: string): bool =
+  ## A display the frame only hands pictures to, which hands nothing back: no
+  ## glass to touch and no keys of the frame's. The USB disk (a board says so,
+  ## `boardPanelPaper`; a plane by its device) and the Samsung EMDX over the
+  ## network.
+  boardPanelPaper or panelNameIsPaper(device)
+
 proc panelIsPaper*(device: string, rgb565Canvas = false): bool =
   ## Whether the panel draws in inks, as e-paper (and a monochrome OLED)
   ## does: few colors, greys dithered, nothing faint. How it looks: what a
   ## change costs is `panelIsFast`. Any panel that is not an LCD. A board
   ## says by its panel; a Pi by its device. Without either, an ESP32's LCD
-  ## canvas is its RGB565 buffer.
+  ## canvas is its RGB565 buffer. A USB disk's display (`boardPanelPaper`) is
+  ## paper whatever its picture's format.
+  if boardPanelPaper:
+    return true
   if boardPanelFormat > 0:
     return boardPanelFormat != PanelFormatRgb565
   if rgb565Canvas:
@@ -72,13 +109,13 @@ proc panelIsPaper*(device: string, rgb565Canvas = false): bool =
     true
   else:
     device == "embedded" or device.startsWith("waveshare.") or device.startsWith("inky") or
-      device.startsWith("pimoroni.inky")
+      device.startsWith("pimoroni.inky") or panelNameIsPaper(device)
 
 template panelIsFast*(device: string, rgb565Canvas = false): bool =
   ## Whether a change shows as soon as it is drawn: a press, a finger moving,
   ## an animation. False where each change costs a refresh, so a scene draws
-  ## less often and a press shows with what it did. Today every panel that is
-  ## not paper; a fast e-paper, once there is one, says true here and stays
-  ## paper. The one place the runtime decides it; a template, so it costs no
-  ## function of its own in the firmware.
-  not panelIsPaper(device, rgb565Canvas)
+  ## less often and a press shows with what it did. Every panel that is not
+  ## paper, and the one paper that is fast: the RLCD's 1-bit reflective LCD
+  ## (`boardPanelFast`), which stays paper. The one place the runtime decides
+  ## it; a template, so it costs no function of its own in the firmware.
+  boardPanelFast or not panelIsPaper(device, rgb565Canvas)

@@ -93,7 +93,7 @@ extern void fos_nim_set_colors_impl(const char *json);
 extern void fos_nim_set_palette_impl(const char *json);
 extern void fos_nim_set_event_map_impl(const char *json);
 extern bool fos_nim_set_keyboard_layout_json_impl(const char *json);
-extern void fos_nim_set_status_info_impl(const char *info_json);
+extern void fos_nim_set_status_info_impl(const fos_status_info_t *info);
 extern void fos_nim_set_portal_screen_impl(const char *ssid, const char *pass, const char *ip);
 extern void fos_nim_set_time_zone_impl(const char *time_zone);
 extern const char *fos_nim_load_tz_data_impl(const char *slice_json, const char *time_zone);
@@ -469,6 +469,15 @@ size_t fos_psram_largest_free_block(void)
 
 /* main/fos_assets_flash.c, absent from a build without it. */
 extern int64_t fos_assets_flash_free_bytes_at(const char *path) __attribute__((weak));
+extern int64_t fos_assets_flash_changes(void) __attribute__((weak));
+
+/* How many times the assets on the flash changed (fos_assets_flash.h), -1
+ * where the assets are not on the flash: utils/font.nim asks the fonts folder
+ * again only when it moved, since every lookup there walks the partition. */
+int64_t fos_vfs_assets_changes(void)
+{
+    return fos_assets_flash_changes ? fos_assets_flash_changes() : -1;
+}
 
 /* Free bytes on the filesystem holding `path`, for the Nim side's
  * getAvailableDiskSpace (utils/system.nim): the spool checks it before
@@ -1365,11 +1374,11 @@ bool frameos_nim_load_tz_data(const char *slice_json, const char *time_zone, cha
     return ok;
 }
 
-void frameos_nim_set_status_info(const char *info_json)
+void frameos_nim_set_status_info(const fos_status_info_t *info)
 {
-    if (!s_nim_ready || info_json == NULL || info_json[0] == '\0') return;
+    if (!s_nim_ready || info == NULL) return;
     if (!nim_lock_take()) return;
-    fos_nim_set_status_info_impl(info_json);
+    fos_nim_set_status_info_impl(info);
     nim_lock_give();
 }
 
@@ -1470,6 +1479,26 @@ bool frameos_nim_send_event_wait(uint32_t origin, const char *event, const char 
 bool frameos_nim_send_event(uint32_t origin, const char *event, const char *payload_json)
 {
     return frameos_nim_send_event_wait(origin, event, payload_json, -1, NULL);
+}
+
+extern bool fos_nim_send_input_impl(unsigned int origin, const fos_input_t *input);
+
+bool frameos_nim_send_input(uint32_t origin, const fos_input_t *input)
+{
+    if (!s_nim_ready || input == NULL) return false;
+    if (!nim_lock_take()) return false;
+    bool ok;
+    nim_guard_note_free();
+    if (setjmp(s_nim_oom_jmp) == 0) {
+        s_nim_oom_jmp_armed = true;
+        ok = fos_nim_send_input_impl((unsigned int)origin, input);
+    } else {
+        nim_oom_abort_note("input dispatch");
+        ok = false;
+    }
+    s_nim_oom_jmp_armed = false;
+    nim_lock_give();
+    return ok;
 }
 
 static void note_log_drop(void)
@@ -2587,6 +2616,7 @@ typedef struct {
     mbedtls_ssl_session *got;   /* the session its handshake ended with */
     bool offered;
     bool taken;                 /* the server resumed the one offered */
+    bool resumes;               /* the host took one it was offered before */
     char key[FOS_TLS_SESSION_KEY_LEN];
 } tls_resume_t;
 
@@ -2654,7 +2684,7 @@ static void tls_resume_begin(const char *url)
     }
     if (mine != NULL && mine->task == NULL) {
         mine->task = xTaskGetCurrentTaskHandle();
-        mine->offer = fos_tls_sessions_take(&s_tls_resume->kept, key, now_ms, &stale);
+        mine->offer = fos_tls_sessions_take(&s_tls_resume->kept, key, now_ms, &stale, &mine->resumes);
         mine->got = NULL;
         mine->offered = false;
         mine->taken = false;
@@ -2666,9 +2696,13 @@ static void tls_resume_begin(const char *url)
 
 /* After the connect: the session it ended with is kept for the host's next
  * one, in place of the one offered. A connect that failed keeps neither, and
- * neither does one whose server did not take the session offered: a host
- * that does not resume would hold a slot for nothing. (Its next connect
- * offers none and is kept again, so it is asked every other time.) */
+ * neither does one whose server did not take the session offered and never
+ * took one before: a host that does not resume would hold a slot for nothing.
+ * (Its next connect offers none and is kept again, so it is asked every other
+ * time.) A host that has resumed keeps the session of a refusal: Cloudflare's
+ * edge takes about half the tickets offered to maps.frameos.net, and a
+ * session dropped there made the next connect a full handshake for certain,
+ * 1.1 to 1.4 s of a reTerminal E1003 (a P-384 root) two requests in three. */
 static void tls_resume_end(bool connected)
 {
     if (s_tls_resume == NULL) return;
@@ -2680,8 +2714,9 @@ static void tls_resume_end(bool connected)
     if (mine != NULL) {
         offer = mine->offer;
         spare = mine->got;
-        if (connected && spare != NULL && (offer == NULL || mine->taken)) {
-            spare = fos_tls_sessions_put(&s_tls_resume->kept, mine->key, spare, now_ms);
+        bool resumes = mine->taken || mine->resumes;
+        if (connected && spare != NULL && (offer == NULL || resumes)) {
+            spare = fos_tls_sessions_put(&s_tls_resume->kept, mine->key, spare, now_ms, resumes);
         }
         memset(mine, 0, sizeof(*mine));
     }

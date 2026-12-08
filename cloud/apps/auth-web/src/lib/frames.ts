@@ -40,7 +40,7 @@ import { scenesForFrame } from "./retired-apps";
 import { withStoreSceneOrigin } from "./scene-origin";
 import { sceneEventMapsOf, withSceneEventMaps } from "./scene-event-map";
 import { sceneLayoutsOf, versionIsLayout, withSceneLayouts } from "./scene-layouts";
-import { compiledSceneNames } from "./store";
+import { nimSceneNames } from "./store";
 import { maxSceneZipUncompressedBytes } from "./store";
 import { readSceneZipScenes } from "./scene-zip";
 import { sceneHashes } from "./scenes-patch";
@@ -543,6 +543,41 @@ export function validateFrameSettings(
   return { settings: Object.fromEntries(entries) };
 }
 
+// The settings a claim token may seed its frames with (the claim-tokens
+// route's `settings`): what the flasher's pick of a USB disk device says
+// (docs/usb-disk.md, `usbDiskDeviceSettings` in the SPA), every value as an
+// ESP32 takes it. Nothing else rides a token: a frame's other settings are
+// pushed by its owner, to a device that acks them.
+export const claimTokenSeedSettingKeys: ReadonlySet<string> = new Set([
+  "usb_folder",
+  "usb_file",
+  "usb_replug_ms",
+  "usb_inks",
+  "usb_width",
+  "usb_height",
+  "render_mode",
+]);
+
+export function claimTokenSeedSettings(
+  value: unknown,
+): { settings: Record<string, unknown> | null; error?: undefined } | { error: string } {
+  if (value === undefined || value === null) {
+    return { settings: null };
+  }
+  if (typeof value !== "object" || Array.isArray(value)) {
+    return { error: "invalid_settings" };
+  }
+  const settings = { ...(value as Record<string, unknown>) };
+  if (Object.keys(settings).length === 0) {
+    return { settings: null };
+  }
+  if (Object.keys(settings).some((key) => !claimTokenSeedSettingKeys.has(key))) {
+    return { error: "setting_not_allowed" };
+  }
+  const error = checkContractSettings(settings, "esp32");
+  return error ? { error } : { settings };
+}
+
 // The ESP32 firmware's profile of set_settings, from the contract: the keys
 // that map onto its NVS config and no other. Everything else has no
 // on-device consumer, so the firmware refuses the WHOLE verb on them and the
@@ -652,6 +687,14 @@ export const esp32BrightnessFrameSettingKeys = new Set<string>(
 export const esp32AutoRotateFrameSettingsMinVersion = "2026.11.17";
 export const esp32AutoRotateFrameSettingKeys = new Set<string>(
   contractSettingKeysSince("esp32", esp32AutoRotateFrameSettingsMinVersion),
+);
+// 2026.12.2: the USB disk (a board reporting the USB_DISK panel,
+// docs/usb-disk.md): `usb_folder`, `usb_file`, `usb_replug_ms`, `usb_inks`
+// live from the next picture, `usb_width`, `usb_height` at a restart. The device does not
+// report them back (no frame page of its own), so they are not adopted.
+export const esp32UsbDiskFrameSettingsMinVersion = "2026.12.2";
+export const esp32UsbDiskFrameSettingKeys = new Set<string>(
+  [...contractSettingKeysSince("esp32", esp32UsbDiskFrameSettingsMinVersion)].filter((key) => key.startsWith("usb_")),
 );
 
 // An IANA zone name as the device console and fos_tz accept it
@@ -2165,11 +2208,11 @@ export async function buildScenesPayloadForFrame(
     if (!extracted) {
       return { error: "invalid_scene_payload" };
     }
-    // A cloud frame runs the interpreter only: a legacy compiled scene would
-    // deploy and then log `not_interpreted`. Refuse here, before anything is
-    // committed, and count it.
-    if (compiledSceneNames(extracted.scenes).length > 0) {
-      logWarn("frames.assign.refused_compiled_scene", {
+    // Nothing runs Nim (compiled scenes were removed in FrameOS 2026.12.0):
+    // a scene that carries some would run without it. Refuse here, before
+    // anything is committed, and count it. The wire code stays the old one.
+    if (nimSceneNames(extracted.scenes).length > 0) {
+      logWarn("frames.assign.refused_nim_scene", {
         frameId,
         sceneId: assignment.sceneId,
       });
@@ -2302,7 +2345,7 @@ export async function publicStoreSceneForFrame(
   if (!extracted) {
     return { error: "invalid_scene_payload" };
   }
-  if (compiledSceneNames(extracted.scenes).length > 0) {
+  if (nimSceneNames(extracted.scenes).length > 0) {
     return { error: "scene_requires_compilation" };
   }
   if (extracted.bytes > maxScenesPayloadBytes) {

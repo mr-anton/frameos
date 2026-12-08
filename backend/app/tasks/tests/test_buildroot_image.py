@@ -361,7 +361,7 @@ def test_buildroot_firstboot_setup_uses_with_setup_command():
 
 
 @pytest.mark.asyncio
-async def test_buildroot_frameos_binary_disables_on_device_fallback(monkeypatch, tmp_path):
+async def test_buildroot_frameos_binary_installs_the_release_with_every_driver(monkeypatch, tmp_path):
     calls = {}
     frame = SimpleNamespace(id=1, project_id=1, rpios={})
 
@@ -391,8 +391,7 @@ async def test_buildroot_frameos_binary_disables_on_device_fallback(monkeypatch,
     )
 
     assert result == "result"
-    assert calls["plan"]["target_override"] == FRAMEOS_BUILD_TARGET
-    assert calls["plan"]["allow_on_device_fallback"] is False
+    assert calls["plan"] == {"target_override": FRAMEOS_BUILD_TARGET}
     assert calls["build"]["plan"] == "plan"
     assert calls["build"]["precompiled_install_all_drivers"] is True
 
@@ -509,6 +508,7 @@ def test_buildroot_config_avoids_ncurses_selecting_packages(tmp_path):
     assert "BR2_PACKAGE_E2FSPROGS_RESIZE2FS=y" in config
     assert "BR2_PACKAGE_DOSFSTOOLS=y" in config
     assert "BR2_PACKAGE_DOSFSTOOLS_MKFS_FAT=y" in config
+    assert "BR2_PACKAGE_DOSFSTOOLS_FSCK_FAT=y" in config
     assert "BR2_PACKAGE_NANO=y" in config
     assert "BR2_PACKAGE_IMAGEMAGICK=y" not in config
     assert "BR2_PACKAGE_IPTABLES=y" in config
@@ -932,8 +932,10 @@ def test_base_bootstrap_overlay_installs_expand_sd_card_service(tmp_path, monkey
     assert (overlay / "srv/frameos/state/NetworkManager/var-lib").is_dir()
     assert (overlay / "var/lib/systemd/timesync").is_dir()
     # /boot must be root-only: it can hold one-time provisioning secrets.
-    assert "LABEL=BOOT /boot vfat defaults,noatime,umask=077 0 0" in fstab_text
-    assert "umask=000 0 0\nLABEL=FRAMEOS" not in fstab_text
+    assert "LABEL=BOOT /boot vfat defaults,noatime,umask=077 0 2" in fstab_text
+    assert "umask=000 0 2\nLABEL=FRAMEOS" not in fstab_text
+    # Both FAT partitions are checked at boot: a dirty FAT goes read-only.
+    assert "LABEL=ASSETS /srv/assets vfat defaults,noatime,umask=000 0 2" in fstab_text
     multi_user_wants = overlay / "etc" / "systemd" / "system" / "multi-user.target.wants"
     for service in ("dcron.service", "systemd-timesyncd.service"):
         link = multi_user_wants / service
@@ -943,8 +945,8 @@ def test_base_bootstrap_overlay_installs_expand_sd_card_service(tmp_path, monkey
 
 def test_partition_post_build_script_mounts_boot_root_only():
     script = buildroot_image_module.PARTITION_POST_BUILD_SCRIPT
-    assert "LABEL=BOOT /boot vfat defaults,noatime,umask=077 0 0" in script
-    assert "LABEL=BOOT /boot vfat defaults,noatime,umask=000 0 0" not in script
+    assert "LABEL=BOOT /boot vfat defaults,noatime,umask=077 0 2" in script
+    assert "LABEL=BOOT /boot vfat defaults,noatime,umask=000" not in script
     assert buildroot_image_module.BUILDROOT_NETWORK_MANAGER_CONNECTIONS_FSTAB_LINE in script
 
 
@@ -1043,11 +1045,9 @@ def test_precompiled_sd_image_status_does_not_require_cached_base_metadata(tmp_p
     frame = SimpleNamespace(
         mode="buildroot",
         buildroot={
-            "compilationMode": "precompiled",
             "sdImage": {
                 "status": "ready",
                 "path": str(image_path),
-                "compilationMode": "precompiled",
                 "customizationVersion": buildroot_image_module.BUILDROOT_SD_IMAGE_CUSTOMIZATION_VERSION,
                 "frameosVersion": buildroot_image_module.current_frameos_version(),
                 "precompiledSdImage": {
@@ -1081,11 +1081,9 @@ def test_precompiled_sd_image_goes_stale_when_release_version_moves_on(tmp_path)
     frame = SimpleNamespace(
         mode="buildroot",
         buildroot={
-            "compilationMode": "precompiled",
             "sdImage": {
                 "status": "ready",
                 "path": str(image_path),
-                "compilationMode": "precompiled",
                 "customizationVersion": buildroot_image_module.BUILDROOT_SD_IMAGE_CUSTOMIZATION_VERSION,
                 "frameosVersion": "2026.8.0",
                 "precompiledSdImage": {
@@ -1116,11 +1114,9 @@ def test_base_composed_sd_image_is_not_marked_stale_by_version_pin(tmp_path):
     frame = SimpleNamespace(
         mode="buildroot",
         buildroot={
-            "compilationMode": "shared",
             "sdImage": {
                 "status": "ready",
                 "path": str(image_path),
-                "compilationMode": "shared",
                 "customizationVersion": buildroot_image_module.BUILDROOT_SD_IMAGE_CUSTOMIZATION_VERSION,
                 "frameosVersion": "2026.8.0",
                 "baseImage": {
@@ -1150,7 +1146,7 @@ async def test_buildroot_run_allows_precompiled_sd_image_without_build_environme
         id=1,
         project_id=7,
         mode="buildroot",
-        buildroot={"compilationMode": "precompiled"},
+        buildroot={},
         scenes=[{"id": "scene-1", "settings": {"execution": "interpreted"}}],
     )
     builder = BuildrootImageBuilder(db=None, redis=None, frame=frame)
@@ -1176,7 +1172,7 @@ async def test_buildroot_run_hassio_precompiled_uses_container_even_with_build_h
         id=1,
         project_id=7,
         mode="buildroot",
-        buildroot={"compilationMode": "precompiled"},
+        buildroot={},
         scenes=[{"id": "scene-1", "settings": {"execution": "interpreted"}}],
     )
     builder = BuildrootImageBuilder(db=None, redis=None, frame=frame)
@@ -1225,27 +1221,6 @@ async def test_precompiled_sd_image_patch_uses_local_image_tools_without_docker(
     assert await builder._precompiled_sd_image_patch_image() is None
 
 
-@pytest.mark.asyncio
-async def test_buildroot_run_rejects_source_sd_image_without_build_environment(monkeypatch):
-    frame = SimpleNamespace(
-        id=1,
-        project_id=7,
-        mode="buildroot",
-        buildroot={"compilationMode": "static"},
-        scenes=[],
-    )
-    builder = BuildrootImageBuilder(db=None, redis=None, frame=frame)
-
-    monkeypatch.setattr(
-        buildroot_image_module,
-        "_get_frame_settings",
-        lambda _db, _frame: {"buildEnvironment": {"provider": "none"}},
-    )
-
-    with pytest.raises(RuntimeError, match="precompiled Buildroot SD image mode"):
-        await builder.run()
-
-
 def test_buildroot_no_build_environment_message_mentions_hassio_container(monkeypatch):
     monkeypatch.setenv("HASSIO_RUN_MODE", "ingress")
 
@@ -1268,7 +1243,6 @@ async def test_precompiled_sd_image_shortcut_patches_root_and_boot_only(tmp_path
         "network": {},
         "buildroot": {
             "platform": "raspberry-pi-64",
-            "compilationMode": "precompiled",
         },
         "scenes": [],
         "gpio_buttons": [],
@@ -1438,7 +1412,7 @@ async def test_precompiled_sd_image_shortcut_does_not_fallback_when_disabled(tmp
         id=42,
         project_id=7,
         mode="buildroot",
-        buildroot={"platform": "raspberry-pi-64", "compilationMode": "precompiled"},
+        buildroot={"platform": "raspberry-pi-64"},
         scenes=[],
     )
     builder = BuildrootImageBuilder(db=None, redis=None, frame=frame)
@@ -2348,15 +2322,11 @@ def test_buildroot_stage_overlay_leaves_service_install_to_firstboot(tmp_path, m
         frameos_build=FrameBinaryBuildResult(
             build_id="build123",
             target=FRAMEOS_BUILD_TARGET,
-            compilation_mode="precompiled",
-            source_dir=str(tmp_path),
             build_dir=str(tmp_path),
             archive_path=str(tmp_path / "archive.tar.gz"),
             binary_path=str(frameos_binary),
             driver_library_paths=[],
             driver_library_names=[],
-            cross_compiled=True,
-            prebuilt_entry=None,
             prebuilt_target=None,
             log_path=None,
         ),
@@ -2525,7 +2495,7 @@ def test_buildroot_bootstrap_frame_uses_web_only_and_clears_scenes():
                 "platform": "raspberry-pi-64",
                 "sdImage": {"status": "ready"},
             },
-            "rpios": {"compilationMode": "precompiled"},
+            "rpios": {},
             "terminal_history": [],
             "apps": [],
             "image_url": None,

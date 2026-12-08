@@ -17,7 +17,9 @@ them.
 ## A scene
 
 A scenes file is a JSON array of scenes. Each scene is
-`{ id, name, nodes, edges, fields, settings, apps?, customEvents? }`:
+`{ id, name, nodes, edges, fields, settings, apps?, customEvents? }`, or,
+when the scene is one JavaScript app drawn whole, `{ id, name, app, apps,
+fields, settings, customEvents? }` (see [A scene that is one app](#a-scene-that-is-one-app)):
 
 - `id`: a unique string, kept stable across edits. `name`: shown to people.
 - `settings.execution` is always `"interpreted"`.
@@ -35,8 +37,8 @@ A scenes file is a JSON array of scenes. Each scene is
   ignored, and the lists keep their own placeholder.
 - `settings.category` (optional): the scene's category by its name, which a
   desktop layout groups its list of scenes by. Pick one of the store's:
-  `"Photos"` (the owner's photos or a photo service), `"Art & galleries"` (a
-  collection of artwork the scene carries), `"Video"` (films and video clips
+  `"Photos"` (the owner's photos or a photo service), `"AI sample images"` (the
+  FrameOS gallery's AI pictures, to try a frame with), `"Video"` (films and video clips
   it plays), `"Clocks & time"` (clocks, timers,
   the year at a glance), `"Calendars & agendas"`, `"Weather"` (real
   forecasts), `"Transit"` (departures from public transport stops),
@@ -54,10 +56,12 @@ A scenes file is a JSON array of scenes. Each scene is
 - `settings.needs` (optional): what the scene needs of a frame, when the store
   would read it wrong from the scene: a list of `"fast"` (a fast screen),
   `"touch"` (taps or a mouse), `"keys"` (a keyboard), `"buttons"` (the frame's
-  buttons). Leave it out and the store works it out (a `refreshInterval`
-  under a second is `"fast"`). Set it when the scene adapts: a game that
-  animates on an LCD and turns into a slow puzzle on e-paper says
-  `["touch", "keys", "buttons"]`.
+  buttons), `"video"` (it plays video). Leave it out and the store works it
+  out (a `refreshInterval` under a second is `"fast"`, a `frameos.video` call
+  is `"video"`). Set it when the scene adapts: a game that animates on an LCD
+  and turns into a slow puzzle on e-paper says `["touch", "keys", "buttons"]`.
+  A list you set is the whole answer: a scene that plays video names
+  `"video"` in it.
 - `settings.round` (optional): `true` when the scene works on a round screen
   (see [Round panels](#round-panels)): the store shows it as "Round screen"
   and gives it first to round frames. Code that reads `context.round` or
@@ -80,6 +84,36 @@ A scenes file is a JSON array of scenes. Each scene is
 When you change an existing scene, keep its id, its node ids and everything
 you were not asked to touch exactly as it was, and keep its fields so the
 values people saved still apply. Change the minimum that does what was asked.
+
+### A scene that is one app
+
+Most scenes are one JS app whose `get()` returns the whole picture (usually
+JSX from an `app.tsx`). Write such a scene as that app: `"app": "<key>"`
+naming the entry of its own `apps` map, and no `nodes` or `edges`.
+
+```json
+{
+  "id": "calculator",
+  "name": "Calculator",
+  "app": "calculator",
+  "apps": { "calculator": { "sources": { "app.tsx": "…", "config.json": "…" } } },
+  "fields": [],
+  "settings": { "execution": "interpreted", "refreshInterval": 3600, "backgroundColor": "#000000" }
+}
+```
+
+The app is the scene: its `get()` is the picture, drawn over the whole
+canvas, its `onEvent` hears the events it subscribes to, and its handlers run
+on taps and keys. The scene's `fields` are its fields: declare them on the
+scene and read them from `app.state.<name>` (the app has no node, so nothing
+sets its own `config.json` fields: they keep their defaults).
+
+`app` must name an app of the scene's own `apps` (never a catalog keyword
+such as `render/text`), and a scene with nodes ignores `app`. When the scene
+needs more than that one app (a second app, a code node, an event flow, a
+cache, a value wired into the app), write the graph instead. When you change
+a scene that is one app, keep it one app unless what was asked needs a
+graph.
 
 ## Nodes
 
@@ -187,7 +221,10 @@ part people can see and change:
 
 - Types: `string`, `text`, `float`, `integer`, `boolean`, `color`, `date`,
   `json`, `node`, `scene`, `image`, `font`, `select`, `path`.
-- `value` is the default, always a string (`"600"`, `"true"`, `"Brussels"`).
+- `value` is the default, written as what it is: a number for `integer` and
+  `float` (`600`), `true` / `false` for `boolean`, text for the rest
+  (`"Brussels"`). An app node's `config` is written the same way. Text
+  (`"600"`, `"true"`) is still read everywhere, but is not what to write.
 - `options` (select only) is a list of strings, `["dark", "light"]`, or of
   `{ "value": "dark", "label": "Dark mode" }` pairs. State and config always
   hold the value, never the label.
@@ -2016,12 +2053,46 @@ declare const console: {
   error(...args: any[]): void;
 };
 ```
+
+Where a call or key works when that is not every frame (elsewhere it answers as its comment above says), and
+the permission it takes in config.json's `permissions` (saving the scene fills that list from the code: see
+"Assets and permissions"); `settings` is the namespace in its `settings` list.
+
+| call or key | works on | permission |
+|---|---|---|
+| `frameos.accelerometer()` | ESP32 |  |
+| `frameos.tone()` | ESP32, preview |  |
+| `frameos.storeAction()` | all | `store` |
+| `frameos.frame()` | all | `frame` |
+| `frameos.code()` | all | `code` |
+| `frameos.transfer()` | preview |  |
+| `frameos.video()` | Pi |  |
+| `frameos.seekVideo()` | Pi |  |
+| `frameos.releaseVideo()` | Pi |  |
+| `frameos.videoInfo()` | Pi |  |
+| `frameos.videoFrame()` | Pi |  |
+| `frameos.listAssets()` | all | `assets` |
+| `frameos.assetExists()` | all | `assets` |
+| `frameos.assetSize()` | all | `assets` |
+| `frameos.readAsset()` | all | `assets` |
+| `frameos.writeAsset()` | all | `assets-write` |
+| `frameos.appendAsset()` | all | `assets-write` |
+| `frameos.deleteAsset()` | all | `assets-write` |
+| `frameos.makeAssetFolder()` | all | `assets-write` |
+| `frameos.loadAssetImage()` | all | `assets` |
+| `frameos.openAssetStream()` | all | `assets` |
+| `frameos.getSetting()` | all | `settings` |
+| `app.frame.batteryPercent` | ESP32 |  |
+| `app.frame.wifiRssi` | ESP32 |  |
+| `app.frame.accelerometer` | ESP32 |  |
+| `app.frame.tone` | ESP32, preview |  |
 <!-- END GENERATED: js-api -->
 
 ## Checklist
 
 - `settings.execution` is `"interpreted"`, and one `render` event node starts
-  one straight render flow.
+  one straight render flow (or the scene is one app: `app` names an entry of
+  its `apps`, and it has no nodes).
 - Every app keyword exists, every `config` key is one of its fields, and
   every select value is one of its options.
 - `node` fields are edges from `field/<name>`, never config.

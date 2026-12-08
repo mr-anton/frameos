@@ -8,6 +8,41 @@
 - There are TWO control planes for frames: the self-hosted backend (`backend/` + `frontend/`) and FrameOS Cloud (`cloud/` + `cloud-frontend/`). **Any frame-facing feature or fix must land on both, or explicitly note why it's one-sided** — unless the task says otherwise. When you touch frame panels, frame APIs, device verbs, or provisioning/flashing, check the other control plane before calling the work done. Neither plane builds ESP32 firmware: both flash the signed generic release image, provision over the USB console, and offer the release OTA (`docs/todo.md`, `embedded/esp32/README.md`).
 - The frame workspace UI is SHARED code (`frontend/src`), wrapped for cloud by `cloud-frontend/`. A fix that "doesn't show on cloud" is usually NOT a fork — check the `workspaceSurfaces` gating (`frontend/src/scenes/workspace/`) and remember the cloud serves a PREBUILT bundle: auth-web's predev rebuilds it via turbo (`scripts/build-frames-app.mjs`), but a long-running `pnpm dev` session keeps serving the bundle from its start.
 
+## Where the runtime is going: `docs/greenfield.md`
+
+- The plan from today's runtime to the one we would build now. Decided
+  (owner, 2026-12-04): **C is the native language** the runtime moves to,
+  **gradually**: Nim stays for now and shrinks by replacement, never by a
+  line-by-line translation, and may stay where its checks are what keep code
+  safe (a reader of bytes the frame did not make). **Binary size is still the
+  first objective**: a step is judged by the ESP32 image first.
+- **The freeze** (step 0.2): nothing the end state removes gets a new user.
+  No new UI in Nim (a built-in scene's UI is JSX); no new JSON text across
+  the C↔Nim boundary or into a new native (read the JS object or pass
+  values); no new copy of a rule in a second language (a corpus pins an
+  existing copy, it does not license a new one); no new per-key settings
+  code; no new helper copied between samples. A new native subsystem
+  without untrusted input is written in C and called through the boundary
+  that exists.
+- **An ESP32 setting is a row** (step 5.3): `embedded/esp32/settings-store.json`
+  says where each one lives (its `fos_config_t` field, NVS key, console name,
+  contract key, frame.json key) and the cloud contract gives its range, enum
+  and restart; `generate_cloud_contract.py` writes `fos_settings_store_gen.h`
+  and `fos_settings_table.c` walks it for the defaults, NVS, the console's
+  `set`, both planes' pushes, the change log line and the hello report. A new
+  setting is a row there and in the contract, never a branch in `cmd_set`,
+  `fos_settings_apply`, `ws_handle_set_settings` or `fos_config_save`; a key
+  that needs code of its own is a row with `customApply` (or in `byHand`, with
+  the reason). The generator refuses an esp32 contract key that is neither,
+  and `test_esp32_settings_table.py` refuses a table key named by hand in the
+  walks. The Linux side was a table already (`validateContractSetting`,
+  `frameApiKeyMap`).
+- **A scene is an app** (step 1): the rule is "A scene that is one app"
+  below. Fields declared once (1.2) is not decided: a one-app scene's fields
+  are the scene's, read as `app.state`. A new node kind is a cost the
+  decision of step 1.7 (the graph's runtime off the device, measured at
+  159 KB) has to carry.
+
 ## The iOS app: `docs/ios-app.md`
 
 - `ios/` is a native SwiftUI client of BOTH planes (`FrameOSKit`: the
@@ -127,8 +162,48 @@
   Seven small built-in apps (`ProgramApps`: ifElse, setAsState, log,
   parseJson, …) are no Nim app on a frame: the program runs them as
   JavaScript (`"program": true` in their config.json keeps them out of the
-  registry; doc section "Program apps"). Their Nim modules stay for compiled
-  scenes.
+  registry; doc section "Program apps"). They have no Nim module: compiled
+  scenes, their only importers, were removed in 2026.12.0.
+
+## A scene that is one app: `docs/scene-apps.md`
+
+- A scene written `"app": "<key>"` with no nodes (the key an entry of its own
+  `apps`) IS that app: the runtime gives it no program and renders it with
+  `interpreter.runSceneApp` (the app's `get()` drawn over the canvas by
+  render/image), and `test_scene_app.nim` holds that render to the program
+  of the graph it stands for, pixels and log lines. The app is the unit; the
+  graph is for the scenes that need one. So: the scene says it is one app,
+  and nothing ever takes a graph for one by its shape; a one-app scene is
+  never turned back into a graph to be held, edited or run, only for a
+  runtime too old to read it; a change to what the program's render
+  listener does is a change to `runSceneApp` too. Its fields are the
+  scene's, read as `app.state`. A reader of a scene's raw JSON on the frame
+  asks `sceneNodes` / `sceneEdges` (`scene_app.nim`), and so does the SPA
+  (`utils/sceneApp.ts`, the same corpus). In the editor its `scene.json` is a
+  form, no diagram; the three nodes the editor holds for it
+  (`utils/sceneAppConvert.ts`: the app editor is keyed by node) never leave
+  the editor, and a save, a preview and the AI get the scene as written.
+  "Main app" in the scene settings (temporary) picks which of a scene's apps
+  is the scene, or none for a diagram; a diagram made one app loses its
+  nodes. The samples that are one app are written so (111 of 169, the doc's
+  "The samples"), and so is a new one: `app` and no nodes, its fields the
+  scene's, read from `app.state`; a sample is a graph only when it needs one
+  (several apps, a `repo/apps` app set up by its node, built-in apps and
+  code nodes around a picture). Both planes hold such a scene as written and
+  read its nodes through
+  `scene_nodes` (`app/utils/scene_app.py`) / `sceneNodes`. A runtime from
+  before `firstRuntime` (2026.12.3, in the corpus) is sent the graph by
+  `scenes_for_runtime` / `scenesForRuntime`, where retired apps are lowered
+  too: a new path to a device goes through them, and whatever
+  posts scenes to the browser's preview worker (a release's runtime, pinned
+  on the cloud) goes through `scenesJsonForPreviewRuntime`. The store's
+  `scenes.json` route and its zip download serve the graph unless asked
+  `?app=1`, because a frame from before `app`, an older app and a zip saved
+  by hand say nothing of what reads them: a new first-party reader of either
+  asks `?app=1` (a frame whose runtime reads `app` does, in
+  `scene_store_linux.nim` and `fos_store.c`: keep the two alike). The scene
+  guide teaches the form to the scene AIs. The browser flasher sends a
+  standalone board its samples by the release it writes (`scenesForRelease`).
 
 ## Scene events: the contract is `docs/events-contract.json`
 
@@ -172,8 +247,11 @@
   through `frameos/src/frameos/input_state.nim` — the cursor, the modifiers,
   the keyboard layout, the gestures, the button holds — and reaches a scene only
   under the names it listens for, old names (`mouseMove`) included as contract
-  aliases; the driver side is a struct (`driver_abi.nim`), never JSON per motion
-  report. The ESP32 compiles the pointer and gesture half too (the reTerminal
+  aliases; the driver side is a struct, never JSON per motion report: an
+  `InputEvent` (`input_event.nim`, `applyInput`) from a Linux driver's
+  `DriverInputEvent` and from the ESP32's touch, keys and Bluetooth
+  (`fos_input_t`, `fos_events_dispatch_input`; JSON only where it leaves the
+  render task, `fos_input.c`). The ESP32 compiles the pointer and gesture half too (the reTerminal
   Sticky's and the E1003's GT911 glass, `embedded/esp32/main/fos_touch.c`, queues
   `pointerDown` / `pointerMove` / `pointerUp` on the wire and the render task
   delivers them) and the old-name aliases with them, and since the Bluetooth
@@ -494,7 +572,12 @@
   (`link_order: ...`); when that climbs, or before a release, run
   `tools/link_order.py optimize --build-dir <build> --out link_order.txt`
   on a finished build and commit the file. Stale costs bytes, never
-  correctness.
+  correctness. QuickJS's hot functions stand together at the head of its
+  code (`embedded/esp32/quickjs_hot.txt`, written by `tools/quickjs_hot.py`
+  from a host profile of the CPU benchmark): spread over its 330 KB they
+  shared the 32 KB instruction cache's sets by chance, and any change
+  anywhere moved the JSON benchmark between 480 and 560 ms (452 together).
+  Run the tool when QuickJS or the benchmark's loops change.
 - The image is assembled and linked without branch-target alignment
   (`-mno-target-align`, `--size-opt`); the modules at -O2 because their loops
   are the frame rate keep the assembler's (`FRAMEOS_NIM_HOT_MODULES`,
@@ -599,10 +682,12 @@
   binds to `voiceChat`: REFRESH on the reTerminal E1001/E1002/E1003 presets
   (PDM microphone; the E1004 has none), AI (the Action key) on the reTerminal Sticky (PDM
   microphone on the S3's USB pads), the crown (OK) on the Elecrow CrowPanel
-  2.01" watch (PDM microphone), KEY1 / BOOT on the Waveshare PhotoPainter
-  / 13.3E6 (an ES7210 codec microphone, `fos_codec.c`, whose ES8311 speaker
-  plays the buzzer's notes), AI on the ESP-Mosaico (its one ES8311's own ADC
-  is the microphone when no ES7210 answers) — streams speech to the frame's control
+  2.01" watch (PDM microphone), BOOT on the CrowPanel Advance 2.8" (PDM
+  microphone behind the GPIO45 switch), KEY1 / BOOT / BOOT / BOOT on the
+  Waveshare PhotoPainter / 13.3E6 / ESP32-S3-RLCD-4.2 / Touch-AMOLED-1.75 (an
+  ES7210 codec microphone, `fos_codec.c`, whose ES8311 speaker plays the
+  buzzer's notes), AI on the ESP-Mosaico (its one ES8311's own ADC is the
+  microphone when no ES7210 answers) — streams speech to the frame's control
   plane and runs one turn of the AI chat with the frame in context and only
   the frame-scoped voice tools (`list_scenes`, `activate_scene`,
   `set_scene_state`, `render_now`, `show_image` — a one-picture
@@ -625,7 +710,9 @@
   `voiceUseAlbums`; cloud `frames.voice_permissions` via
   `POST …/voice/permissions`), enforced where the turn's tool list is built
   (`VOICE_TOOL_PERMISSIONS` / `voiceToolPermissions`), and the controls are
-  drawn only on a frame with a microphone (`utils/voiceChat.ts`). The upload route, the
+  drawn only on a frame with a microphone (`utils/voiceChat.ts`, the iOS
+  app's `Microphone`: both lists pinned to the backend's presets by
+  `test_microphone_presets.py`). The upload route, the
   caps, the prompt, the tool definitions and the progress words (what the
   panel says while a turn runs: the closing chunk answered as NDJSON for a
   frame that asks, docs/voice-chat.md "Progress on the panel") are the same
@@ -818,11 +905,22 @@
   own (its tool names, its output format).
 - After editing it, run `python3 frameos/tools/generate_scene_guide.py`. It
   fills the events table from `docs/events-contract.json` and the JS API from
-  `frontend/src/utils/appTypeDeclarations.ts`, refuses when the runtime's
-  `frameos` object or `app.frame` keys disagree with those declarations, and
-  writes the backend and cloud copies (the backend suite runs `--check`). Then
-  run the AI evals above. Keep it free of Nim: the cloud prompt is tested for
-  that.
+  `frontend/src/utils/appTypeDeclarations.ts`, and writes the backend and
+  cloud copies (the backend suite runs `--check`); the cloud's AI context
+  (`generate-ai-context.mjs`) reads its declarations from the guide. Then run
+  the AI evals above. Keep it free of Nim: the cloud prompt is tested for that.
+- **The JS API is described once: `docs/frameos-api.json`** (every `frameos`
+  call, `app`, `app.frame` and the globals: arguments and result by kind and by
+  TypeScript type, the permission, the hosts that have it, and `published:
+  false` for the async API not public yet). A call added, changed or removed
+  is a row there: run `python3 frameos/tools/generate_frameos_api.py` (writes
+  `frontend/src/utils/frameosApi.gen.ts`, which `appTypeDeclarations.ts` puts
+  together with the types it names, and refuses when `sceneAccess.ts` would
+  not detect a permission a row gives; the backend suite runs `--check`), then
+  the scene guide's generator. `test_frameos_api_table.nim` holds the
+  runtime's own `frameos`, `app`, `app.frame`, context and globals to the
+  table, so neither side can grow a call alone. Never declare a call by hand
+  in a fourth place.
 
 ## Rendering on the server: `docs/server-rendering.md`
 
@@ -877,6 +975,40 @@
   sent (the hub's `messageForServerRenderedBoard`, the backend's
   `frame_command_wire`). A new way to put scene content on a board checks
   `planeKeepsSceneState` / `is_thin_client_frame` first.
+
+## The USB disk: `docs/usb-disk.md`
+
+- `USB_DISK` is a panel with no glass: an ESP32-S3 that is a USB stick for a
+  display that shows a stick's pictures (the Samsung EMDX), each picture a new
+  stick of one file put in by a replug in software
+  (`components/frameos_display/usb_disk_panel.c` on TinyUSB, the S3's alone;
+  the volume `usb_disk_volume.c` is pure, `main/tests/test_fos_usb_disk.c`,
+  run by `test_esp32_usb_disk.py`). Devices `usb.disk` (generic) and the
+  EM32DX's `samsung.em32dx_usb` (native) and `samsung.em32dx_usb_thin`
+  (always remote, `USB_DISK_THIN_DEVICES`) beside the over-LAN driver.
+- **One buffer**: the canvas is the panel buffer, served as a BMP computed a
+  sector at a time; never the LCD rule's copies. Its size is the frame's,
+  upright (`fos_rotation()` is 0: the display turns a portrait picture),
+  halved on a board it does not fit (`fos_usb_volume_fit`), and a USB disk has
+  no ESP32 memory model on any plane (`frame_render_device` and its ports
+  return none).
+- **A thin client gets the plane's PNG** (`X-FrameOS-Picture: png`, both
+  planes: backend `scene_png_for_board`, cloud `usb-disk-picture.ts`):
+  lossless, made smaller only to fit the board's `X-FrameOS-Picture-Max`, never
+  turned or dithered. The board holds no buffer and sends no snapshot, so each
+  plane keeps what it served as the frame's image.
+- Folder, file name and replug are settings on both planes and the console
+  (contract `usb_folder`, `usb_file`, `usb_replug_ms`, `usb_width`,
+  `usb_height`; a backend's `usbFolder` / `usbFile` / `usbReplugMs`, where
+  empty is the device's folder and `/` the root), checked by the same name
+  rules as the firmware's (`usb_disk_name_ok`, `usb_disk_pattern_ok`).
+- **The cloud offers the devices by name too**: its flasher tells the board
+  `usbDiskDeviceSettings` (`utils/usbDiskDevices.ts`, pinned to the backend's
+  tables) over the console and seeds the new frame with the same through the
+  claim token's `settings` (`claimTokenSeedSettings`: those keys alone,
+  checked at mint; a `render_mode` remote counts against the plan's
+  cloud-rendered frames at enrollment). A new USB disk device is a row in
+  both tables, never a cloud-only list.
 
 ## Scenes inside scenes: `docs/scene-rhythm.md`
 
@@ -933,7 +1065,8 @@
   never a prop that makes a copy.
   A rectangle of the panel keeps its own damage record in `svg_frames.nim`
   (`takePanelRegion`): a new way to write a rectangle's pixels without a render
-  of it takes that record too.
+  of it takes that record too, or hands the rectangle the record of the buffer
+  it copied from (`restorePanelRegion`, a window that is not due).
 - **Windows** (`docs/scene-layouts.md` "Windows"; the `Windows 98`, `Tiling`,
   `macOS`, `BeOS`, `Classic Mac`, `NeXTSTEP`, `OS/2 Warp`, `Omarchy` and `Commander` samples): on a Pi, an ESP32 and in the browser when the
   page turns it on (`frameos_wasm_set_windowed`; the windowed
@@ -1066,9 +1199,12 @@
   (`panel_shape.panelIsFast`, `UiInput.slow`) decides when and how often to
   draw: presses, a drag taken whole, animation, `<img>` in the render, a
   split's interval, the built-in scenes' taps. `paper` (`panelIsPaper`) and
-  `color` decide how it looks. Today fast is paper's opposite on every
-  panel; a fast e-paper changes `panelIsFast` alone, so never key a speed
-  decision on paper.
+  `color` decide how it looks. Fast is paper's opposite on every panel but
+  one: the Waveshare ESP32-S3-RLCD-4.2's 1-bit reflective LCD is fast and
+  paper (`boardPanelFast`, from the firmware's `fos_display_fast` or a
+  plane's `set_frame` panel name), so never key a speed decision on paper.
+  In the firmware, `fos_display_fast` is the speed (every LCD, that one
+  too) and `fos_display_is_lcd` the RGB/QSPI frame buffers.
 - Flash is the budget: the layer cost +37.3 KB on the ESP32-S3 image. A new
   class or element goes in `tailwind.nim` / `layout.nim`, `docs/jsx-ui.md`
   and the scene guide's JSX section, and the PR says what it cost (the
@@ -1125,7 +1261,15 @@
   the panel: `reportInterpreterDiscards`), and a whole-frame SVG on an LCD repaints only
   pixie's damage box (`utils/svg_frames.nim`, keyed on the firmware's write
   count per buffer): a new writer into an LCD buffer that is not a render in
-  place calls `fos_display_mark_written`.
+  place calls `fos_display_mark_written`. A box that scrolled has its pixels
+  moved instead where that is exactly what drawing gives (pixie's
+  `scrollDamage`, `movedAs`; docs/jsx-ui.md "A box that scrolled moves"):
+  a new kind of element, or a store that depends on the pixel's place (a
+  dither), is one `movedAs` refuses until a test shows it moves exactly.
+  Something that draws whole frames from an SVG of its own and forgets what
+  the rectangles held keeps the buffers' records
+  (`forgetPanelRegions(wholeFrames = false)`, as `drawUi` does): forgotten
+  at every render, the switcher never had a frame to compare on an LCD.
 - **Partial refresh on e-paper** (doc section of that name): a panel in
   `PARTIAL_PANELS` updates through `fos_display_update`, which keeps the exact
   picture on the glass, and `panel_damage.nim` dithers only the runs of the
@@ -1244,8 +1388,8 @@
   The filters run natively on purpose: `only` drops a line before it is a JS
   string, because the JS heap and the 20 s interpreter budget are what limit a
   long feed on an ESP32. `repo/apps/json/icalJson` is the worked example; a
-  new reader option is a `LineOptions` field and the declarations in
-  `appTypeDeclarations.ts`. A reader lives for the call that opened it, and a
+  new reader option is a `LineOptions` field and `openLines`'s row in
+  `docs/frameos-api.json`. A reader lives for the call that opened it, and a
   temp file stays on the card while a reader holds its spool.
 
 ## Async JavaScript: `docs/async-js.md`
@@ -1272,8 +1416,9 @@
   everywhere. A slow scene is usually a render waiting on the network: move
   the wait into `<img src>`, `useFetch` or an async `init()`, never a
   `setNextSleep` loop around a synchronous `fetchImage` (what froze the Scene
-  store, 2026-11-15). Not in the scene guide or `appTypeDeclarations.ts` yet:
-  making it public is those two plus the AI evals.
+  store, 2026-11-15). Not in the scene guide or `appTypeDeclarations.ts` yet
+  (`published: false` in `docs/frameos-api.json`): making it public is its rows
+  there, the guide, plus the AI evals.
 - **A body bigger than memory is read in pieces**: `fetch(url, { onChunk })`
   (the doc's "A response in pieces"; `fetch.chunks` says a runtime has it).
   An ESP32's I/O task reads the body off the socket a piece at a time
@@ -1347,7 +1492,9 @@
   plays it. A new source of frames goes through the same guard.
 - Scenes that call these need `video` (`utils/sceneNeeds.ts` `VIDEO_CALL`,
   the backend's `_scenes_use_ffmpeg` installs `ffmpeg` on Raspberry Pi OS, an
-  ESP32's store asks `without=video`): keep the three alike. The samples are
+  ESP32's store asks `without=video`): keep the three alike. A scene that
+  states `settings.needs` is taken at its word, `video` included: Files plays
+  video on a Pi, lists none on an ESP32 and states its needs without it. The samples are
   Video player, Files (its viewer), Immich videos, Camera wall, Video from
   URL, Archive films and Slow movie, all out of the playground.
 
@@ -1547,7 +1694,11 @@
   quota pool (`countFramesForAccount` leaves them out).
 - Deliberately one-sided: assets and a color mode exist on the backend's
   virtual frame and not on the cloud's (yet); the plan gate and the hub
-  device exist on the cloud alone.
+  device exist on the cloud alone. So does, by nature, a backend's virtual
+  frame shown on a Samsung EMDX on the LAN (its `device`; the worker's
+  `app/tasks/virtual_display.py` pushes each picture and tries again every
+  minute while the display sleeps; `samsung_mdc.py` is the Linux driver's
+  protocol, `drivers/samsungEmdx`: keep the two alike).
 
 ## The browser flasher: `cloud/docs/flasher.md`
 
@@ -1641,13 +1792,40 @@
   `STRIPE_CHECKOUT_OPEN=1` (`checkoutOpenTo`): a real payment is made and
   refunded first.
 
+## The cloud's legal pages are promises: `cloud/docs/records-of-processing.md`
+
+- Cloud-only by nature. The privacy page's provider table is
+  `getProcessors()` in `cloud/apps/auth-web/src/lib/legal.ts`, and
+  `records-of-processing.md` is the same list as the GDPR art. 30 record. A
+  change to what the cloud collects, who receives it or how long it is kept
+  changes all three, with the page's `lastUpdated`: **new data to a provider
+  already listed is a change to its row** (the Cloudflare row said "no
+  account data" while R2 held every photo; the OpenAI row had no voice
+  recordings; found 2026-12). A row that depends on a setting follows the
+  setting (Microsoft with `PHOTODNA_SUBSCRIPTION_KEY`).
+- **A notice to the operator names nobody.** The server-side PostHog
+  events (`cloud/docs/deployment.md` "Operational Notifications") reach
+  Discord, which is no processor: no name and no email address goes into
+  one, whatever the cookie banner was answered (`signup-notifications.ts`,
+  the scene report route). `admin_url` is how an operator finds out who.
+- What a deleted account leaves behind is listed on the privacy page and
+  nothing else may stay: a new table that keeps a person's address or IP
+  past `ON DELETE SET NULL` gets a retention in `scripts/db-cleanup.sh` and
+  a line there.
+- The store's moderation mail (`moderation-notices.ts`: the statement of
+  reasons on a pull, the decision to a reporter) and the plan's withdrawal
+  function (`plan-withdrawal.ts`, the "Withdraw from contract" button) are
+  legal duties, not conveniences: the Digital Services Act and the Consumer
+  Rights Directive fix what they say and how they are labelled, so change
+  their words with `cloud/docs/operational-runbooks.md` and the terms.
+
 ## Top-level layout
 - `backend/` – Python FastAPI application that exposes REST/WS APIs, schedules background jobs, and manages persistence via SQLAlchemy. Includes Alembic migrations, ARQ worker tasks, and pytest suites. 【F:backend/app/fastapi.py†L1-L101】【F:backend/app/tasks/worker.py†L1-L64】【F:backend/app/models/user.py†L1-L16】
 - `frontend/` – React + TypeScript single-page application built with esbuild, Tailwind, and kea state management. Compiled assets live in `frontend/dist` and are served by the backend when present. 【F:frontend/package.json†L1-L66】【F:backend/app/fastapi.py†L38-L86】
 - `frameos/` – Nim-based runtime for devices, containing system drivers, Nim app definitions, and assets compiled into the on-device application. Nim apps live in `src/apps`; repo-provided JavaScript app templates live outside the runtime under `repo/apps/<folder>/<app>`, the folder naming what the app returns (`image`, `text`, `json`, `logic`). Entry point `src/frameos.nim` is a small CLI (see "Device runtime" below); `make build` writes the binary to the gitignored `frameos/build/frameos`.
 - `e2e/` – The end-to-end suites: the scene-renderer snapshot harness (`e2e/run`, `e2e/snapshots`), the Playwright frontend suite (`e2e/frontend-visual`, incl. the cloud `/frames` specs) and the opt-in real-SSH deploy test (`e2e/deploy`). `e2e/README.md` describes each, how CI runs them and which snapshots CI commits itself.
 - `embedded/` – The ESP32 firmware (`embedded/esp32`, ESP-IDF + the Nim runtime compiled to C) and the Pico W / Pico 2 W thin client (`embedded/pico`, pico-sdk C; Pimoroni Inky Frames). Neither control plane builds firmware: both flash signed release images (a Pico's is a `.uf2` dragged onto the BOOTSEL drive, then provisioned over the same `usb_api` console as an ESP32). The Pico is a thin client by hardware — its PSRAM cannot be memory-mapped — so a plane renders for it. The cloud renders for thin clients (an ESP32-C3 links to it), but the Pico's firmware has no cloud client yet, so the self-hosted backend is its only plane for now (`embedded/pico/README.md` "Limitations", `docs/embedded-todo.md`). The IDF-free ESP32 modules have host tests (`embedded/esp32/main/tests`, see that README's Layout); the Pico's SDK-free modules have theirs in `embedded/pico/tests` (`make -C embedded/pico/tests`). The ESP32-S31 (the Espressif ESP-Mosaico, image `esp32-s31-generic`) is the one chip on ESP-IDF 6.1.1, a preview target built in Espressif's own image with a component lock of its own (README "Toolchain"), and its USB-C is the chip's OTG port: FrameOS's console and the ROM's download mode are two USB devices, so every browser flasher asks for the port again at each change (`s31DownloadPort.ts`, `askForPortAgain`, `PortAgainPrompt.tsx`). `'esp32-s31'` starts with `'esp32-s3'`: tell chips apart with `releaseChip` / `releasePlatformChip`, never a prefix.
-- `android-frame/` – The Android frame: an app (`net.frameos.frame`, "FrameOS Frame"; "FrameOS" alone is kept for a control-panel app) that runs the bionic FrameOS runtime as its child and is the panel, touch and accelerometer for it (`docs/android-frame.md`). Every release publishes one APK per ABI (`ci-build.sh`, the release's `build-android-frame` job); its runtime is the Linux one built for `--os:android`, so frame-facing work reaches it with no plane of its own. A new FrameOS is a new APK: neither plane offers it an update (`isAndroidFrame`).
+- `android-frame/` – The Android frame: an app (`net.frameos.frame`, "FrameOS Frame"; "FrameOS" alone is kept for a control-panel app) that runs the bionic FrameOS runtime as its child and is the panel, touch and accelerometer for it (`docs/android-frame.md`). Every release publishes one APK per ABI (`ci-build.sh`, the release's `build-android-frame` job) and builds Google Play's App Bundle from the same runtimes (`build-android-bundle`: signed with the upload key, a workflow artifact the owner uploads, `continue-on-error` so Play never holds a release; docs "Google Play"); its runtime is the Linux one built for `--os:android`, so frame-facing work reaches it with no plane of its own. A new FrameOS is a new APK: neither plane offers it an update (`isAndroidFrame`).
 - `ios/` – The native iOS app (SwiftUI) for both control planes; `docs/ios-app.md` is how it stays in step with the SPA, `ios/README.md` how to build it.
 - `cloud/` – FrameOS Cloud: the hosted service (Next.js + Drizzle/Postgres) behind `cloud.frameos.net` and `scenes.frameos.net` (legacy `account.frameos.net` redirects) — accounts, device/backend linking, and the scene store. Part of the monorepo's single pnpm workspace (one root lockfile, Turborepo builds); run pnpm commands from `cloud/`, see `cloud/README.md` and `cloud/docs/cloud-frames.md`. CI runs via `.github/workflows/cloud-ci.yml`.
 - Supporting files at the root include the Docker configuration (`Dockerfile`, `docker-compose.yml`, `docker-entrypoint.sh`), the install/setup scripts under `scripts/`, and the version metadata (`versions.json`, `project-folders.json`, `buildroot-images.json`, `cross-toolchain-images.json`) for packaging and deployment. There is no Procfile any more.
@@ -1728,7 +1906,7 @@
 - **pixie is in the tree** (`frameos/pixie`, a squashed subtree of the FrameOS fork since 2026-11-07; `config.nims` puts its `src/` on the path, `FRAMEOS_PIXIE_PATH` points at another checkout). A change to the rasterizer, the SVG reader or the codecs is an ordinary change here: run `make test-pixie` (its own image tests) next to the FrameOS tests. A change to a decoder, a font reader or the inflater also gets `make fuzz-pixie` (every fuzzer in `pixie/tests` with the checks a release turns off left on, under AddressSanitizer; the **pixie fuzzers** workflow runs it on such a change and nightly): a fuzzer's open finding is fenced off in the open (`tools/run_pixie_fuzzers.sh`), and the fix takes the fence away. Interactive render performance is `docs/perf-todo.md`; the device's `set debug 1` puts a per-phase split on every render line (`frameos/render_probe.nim`).
 - Entry point `src/frameos.nim` is the runtime's CLI, not a bare `waitFor startFrameOS()`: `start` (the default, also for any unrecognised `--flag`) runs `startFrameOS()` in a retry loop with the boot guard; `version` / `--version` / `-v` prints the compiled version and exits — it used to fall through to `start` and boot a second runtime next to the service, which is how release 9.2 shipped a 9.1 runtime, so keep that branch first; `check` verifies the binary starts; `setup` (`--with-setup=/boot/frameos-setup.json[.gz]`, `--reboot-if-required`) runs first-boot device setup; `driver-setup` and `set-display` (`--device`, `--width`, `--height`, `--rotate`, `--vcom`, `--upload-url`) patch and apply the display; `upgrade` (`--dry-run`, `--no-reboot`) pulls the latest GitHub release; `privileged-worker` is the root side of the privileged door on Buildroot frames; `help` lists them. Drivers, system integrations, and Nim app implementations live in nested directories (`src/apps`, `src/drivers`, `src/system`, `src/frameos`); JavaScript example app sources/configs live under `repo/apps/<folder>/<app>`.
 - JavaScript repo apps under `repo/apps/<image|text|json|logic>/<app>` are catalog templates for custom code apps; a scene copies one into its own `apps` map, with `origin` naming the template (until 2026.10.13 they all sat under `repo/apps/code`, and readers match an old origin by the app's name). Do not generate or commit Nim wrappers inside `repo/apps`; compiled scenes that use them copy their sources into generated `src/apps/sceneapp_*` folders during build/deploy.
-- `frameos/Makefile` is the build entry: `make build` (app loaders → driver sources → shared driver libraries → assets → `nim c src/frameos.nim` into `build/frameos`), `make run`, `make test` (`nimble test`), `make test-shard SHARD=n` (what CI's "FrameOS Nim Tests" shards run, via `tools/run_test_shard.sh`), `make cross-<target>` / `make release-<target>` / `make release-all` (`backend/bin/cross`, the Docker cross-toolchain builds). `frameos.nimble` holds the dependencies and the `build_quickjs` task; `nimble build` itself can crash the compiler on macOS, so prefer `make build` / `nim c` directly. `nimble.lock` is the truth for package versions (bump a pin in `frameos.nimble` with it); the gitignored `nimble.paths` is `nimble setup`'s copy of it, `config.nims` refuses one older than the lock, and `python3 tools/nimble_paths.py` refreshes it (the Makefile, `build_wasm.sh` and the ESP32's `build_nim.sh` run it first).
+- `frameos/Makefile` is the build entry: `make build` (app loaders → driver sources → shared driver libraries → assets → `nim c src/frameos.nim` into `build/frameos`), `make run`, `make test` (`nimble test`), `make test-shard SHARD=n` (what CI's "FrameOS Nim Tests" shards run, via `tools/run_test_shard.sh`), `make release-<target>` / `make release-all` (`backend/bin/cross release`, the Docker cross-toolchain builds of the release; there is no per-frame build any more). `frameos.nimble` holds the dependencies and the `build_quickjs` task; `nimble build` itself can crash the compiler on macOS, so prefer `make build` / `nim c` directly. `nimble.lock` is the truth for package versions (bump a pin in `frameos.nimble` with it); the gitignored `nimble.paths` is `nimble setup`'s copy of it, `config.nims` refuses one older than the lock, and `python3 tools/nimble_paths.py` refreshes it (the Makefile, `build_wasm.sh` and the ESP32's `build_nim.sh` run it first).
 - **Nim test cost is compile cost.** Every test file is its own binary and compiles most of the tree (a server or interpreter test is ~6 s of Nim frontend plus 300 C files; the 45 MB `src/assets/repo_scenes.nim` string-literal module is NOT the problem, it compiles in under 2 s). `config.nims` builds `-d:testing` binaries with `--opt:none`, which halves a cold C compile; CI's warm nimcache skips gcc entirely, so what you can still make slower is the frontend (imports) and the run. A test must never wait out a real runtime interval: stub the hook instead (`setMetricsHooksForTest(sleepHook = …)`, the chromium app's `chromiumSettleHook` is already a no-op under `-d:testing`, `RunnerThread.stopMessageLoop` ends `startMessageLoop` instead of letting `maxIterations` run out at 200 ms a pass). Before that, three tests were 140 s of the suite's 240 s of run time (2026-10-11).
 
 ## The hardware bench: `.claude/skills/frame-bench/SKILL.md`
@@ -1766,7 +1944,7 @@
 
 ## Deployment & operations
 - Docker support: top-level `docker-compose.yml` builds the full stack (backend plus dependencies) exposing port 8989 and persisting SQLite DB under a named volume. SQLite is the self-hosted backend's only supported database: `DATABASE_URL` is settable because the backend uses SQLAlchemy, but no other engine is tested and no other driver ships. (The cloud's Postgres is a separate stack under `cloud/`.) Backend Postgres support was briefly documented in September 2026 and withdrawn — do not re-add it without someone who actually needs it.
-- The root `Dockerfile` is multi-stage: `runtime` is the published backend image (`docker build --target runtime -t frameos .`, what `README.md` and CI's "Build Docker Image" job build), `esp32-ci` is the ESP-IDF + Nim toolchain image the ESP32 firmware job builds in, and `app-builder` / `nim-toolchain` / `python-deps` are its intermediate stages. The plain runtime container is all a normal install needs; the Docker socket + `--privileged` variant in `README.md` exists only for the deprecated per-frame source build (`docs/legacy-source-builds.md`). Watchtower example commands in `README.md` show daily update flows.
+- The root `Dockerfile` is multi-stage: `runtime` is the published backend image (`docker build --target runtime -t frameos .`, what `README.md` and CI's "Build Docker Image" job build), `esp32-ci` is the ESP-IDF + Nim toolchain image the ESP32 firmware job builds in, and `app-builder` / `nim-toolchain` / `python-deps` are its intermediate stages. The plain runtime container is all a normal install needs; the Docker socket + `--privileged` variant in `README.md` only hands the backend a local build environment (SD images, FrameOS Remote's source fallback). Compiled scenes and the per-frame source build were removed in 2026.12.0 (`docs/nim-to-js-conversion.md` is the way across): a deploy installs a release binary and its driver libraries, nothing else, and nothing compiles Nim on a user's behalf. Watchtower example commands in `README.md` show daily update flows.
 - Environment variables documented in backend config govern integration with Home Assistant (HASSIO), Redis, PostHog analytics, and secret management. 【F:README.md†L24-L71】【F:backend/app/config.py†L1-L86】
 
 ## Getting started quickly

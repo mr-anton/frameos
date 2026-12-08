@@ -1,5 +1,4 @@
 import { Edge, Node } from 'reactflow'
-import type { FrameCompilationModeOptionValue } from './utils/frameBuildOptions'
 import type { FrameId } from './utils/frameId'
 import type { ScheduledEventName } from './utils/scheduleEvents'
 import type { EventOrigin } from './utils/eventsContract.gen'
@@ -29,6 +28,7 @@ export type FrameEmbeddedHardwarePreset =
   | 'elecrow_crowpanel_advance_2in8'
   | 'guition_esp32_4848s040'
   | 'waveshare_esp32_s3_touch_amoled_1_75'
+  | 'waveshare_esp32_s3_rlcd_4_2'
   | 'elecrow_crowpanel_watch_2in01'
   | 'elecrow_crowpanel_rotary_1in46'
   | 'espressif_esp_mosaico'
@@ -351,6 +351,20 @@ export interface FrameType {
     emdxPin?: string
     emdxMac?: string
     emdxServePort?: number
+    /** A virtual frame on an EMDX: how long a picture waits for a display that
+     * does not take it (minutes; unset = a day). */
+    emdxWaitMinutes?: number
+    /** The USB disk (device `usb.disk`, `samsung.em32dx_usb*`; docs/usb-disk.md): the
+     * folder on the stick (unset or "" = the device's own, "/" = the root), the file
+     * name without its extension (`{n}` = the picture's number; unset = frameos-{n})
+     * and how long the stick is unplugged between pictures (ms, 0 = no replug;
+     * unset = 1500), the display's inks (`rgb` or `spectra6`, unset = the
+     * device's: docs/usb-disk.md "Colors"). The picture's size is the frame's
+     * width and height, the display's own shape. */
+    usbFolder?: string
+    usbFile?: string
+    usbReplugMs?: number
+    usbInks?: string
     psramMB?: number
     /** ESP32 power management, backend-managed frames.
      *
@@ -469,6 +483,7 @@ export interface FrameType {
         | 'seeed_reterminal_sticky'
         | 'sunton_esp32_8048s070'
         | 'waveshare_esp32_s3_touch_amoled_1_75'
+        | 'waveshare_esp32_s3_rlcd_4_2'
         | 'elecrow_crowpanel_5in79'
         | 'elecrow_crowpanel_advance_2in8'
         | 'elecrow_crowpanel_epd_4in2'
@@ -520,6 +535,17 @@ export interface FrameType {
   click_sounds?: ClickSounds
   /** ESP32: auto-rotate by the accelerometer (`auto_rotate`); unset = off. */
   auto_rotate?: boolean
+  /** ESP32 USB disk (`hardware.panel` USB_DISK, docs/usb-disk.md, 2026.12.2+): the
+   * folder on the stick ("" or "/" = the root), the file name without its extension
+   * (`{n}` = the picture's number), how long the stick is unplugged between
+   * pictures (ms, 0 = no replug), and the picture's size (0 = 1920x1080; a restart). */
+  usb_folder?: string
+  usb_file?: string
+  usb_replug_ms?: number
+  /** The display's inks: `rgb` (any color) or `spectra6`, which the picture is dithered to. */
+  usb_inks?: string
+  usb_width?: number
+  usb_height?: number
   /** ESP32: the chip's clock, 160 MHz (battery) or 240 (performance); unset = auto. */
   cpu_mode?: CpuMode
   /** ESP32: where its scenes run (docs/server-rendering.md); unset = on the frame. */
@@ -533,8 +559,8 @@ export interface FrameType {
   led_type?: 'gpio' | 'gpio_inverted' | 'ws2812'
   flip?: 'horizontal' | 'vertical' | 'both' | ''
   scenes?: FrameScene[]
-  /** How many scenes are on the legacy compiled path (a source build on every deploy). */
-  compiled_scene_count?: number
+  /** How many of the frame's scenes carry Nim that nothing runs since FrameOS 2026.12.0 (sceneCarriesNim). */
+  nim_scene_count?: number
   debug?: boolean
   last_log_at?: string
   log_to_file?: string
@@ -1392,6 +1418,8 @@ export interface FrameSceneSettings {
   /** The scene asks the frame's layout for the whole panel, unless a field with role fullScreen says otherwise
    * (utils/fullScreen.ts). */
   fullScreen?: boolean
+  /** Always written 'interpreted' (older runtimes read it). 'compiled' is only ever READ, off a scene saved before
+   * FrameOS 2026.12.0 removed compiled scenes; normalizeSceneExecution stamps it 'interpreted'. */
   execution?: 'compiled' | 'interpreted'
   autoArrangeOnLoad?: boolean
   splitScreenLayout?: Record<string, any>
@@ -1473,8 +1501,13 @@ export interface EventMapRule {
 export interface FrameScene {
   id: string
   name: string
-  nodes: DiagramNode[]
-  edges: DiagramEdge[]
+  /** Absent on a scene that is one app (`app`, docs/scene-apps.md): read
+   * them through `sceneNodes` / `sceneEdges` (utils/sceneApp.ts), or expand
+   * the scene first. The editor works on the expanded graph. */
+  nodes?: DiagramNode[]
+  edges?: DiagramEdge[]
+  /** The key in `apps` of the app this scene is, when it is one app. */
+  app?: string
   apps?: Record<string, SceneApp>
   fields?: StateField[]
   customEvents?: FrameEvent[]
@@ -1785,7 +1818,6 @@ export interface FrameBuildrootConfig {
   // (SSH key, FrameOS Remote) is on it until someone puts it there.
   adopted?: boolean
   platform?: string
-  compilationMode?: FrameCompilationModeOptionValue
   sdImage?: {
     status?: 'idle' | 'queued' | 'building' | 'ready' | 'error' | 'missing' | 'stale'
     buildId?: string
@@ -1814,7 +1846,6 @@ export interface FrameBuildrootConfig {
 export interface FrameRpiOSConfig {
   platform?: string
   crossCompilation?: '' | 'auto' | 'always' | 'never'
-  compilationMode?: FrameCompilationModeOptionValue
 }
 
 export interface FrameEmbeddedConfig {

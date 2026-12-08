@@ -1136,6 +1136,12 @@ export const frameEnrollmentTokens = pgTable(
     // person's): every enrollment of such a token is born `pending`, whatever
     // its max_uses, and waits for the owner's Confirm click (migration 0085).
     mintedByApiToken: boolean("minted_by_api_token").default(false).notNull(),
+    // Settings every frame this token enrolls starts with: the hardware the
+    // owner picked in the flasher says them (a Samsung EM32DX behind a USB
+    // disk: its folder, its size, where its scenes run; docs/usb-disk.md),
+    // and the flasher told the board the same over its console. Contract
+    // keys and values, checked at mint (claimTokenSeedSettings, migration 0087).
+    settings: jsonb("settings").$type<Record<string, unknown>>(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -2181,6 +2187,36 @@ export const providerPayments = pgTable(
       table.mode,
       table.kind,
       table.transactionId,
+    ),
+  }),
+);
+
+// A consumer's withdrawal from the contract for a paid plan (migration 0088;
+// cloud/docs/billing.md "Withdrawing within 14 days"): the statement the
+// online withdrawal function took, one per subscription. Not a ledger table:
+// it holds a name and an address, moves no money, and goes with the account.
+export const planWithdrawals = pgTable(
+  "plan_withdrawals",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    accountId: uuid("account_id")
+      .notNull()
+      .references(() => accounts.id, { onDelete: "cascade" }),
+    // The payment provider's subscription the statement is about.
+    subscriptionRef: text("subscription_ref").notNull(),
+    planCode: text("plan_code").notNull(),
+    // What the consumer confirmed: their name, and the address the
+    // acknowledgement was sent to (null when the account has none).
+    name: text("name").notNull(),
+    email: text("email"),
+    submittedAt: timestamp("submitted_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => ({
+    accountIdx: index("plan_withdrawals_account_idx").on(table.accountId),
+    subscriptionUnique: uniqueIndex("plan_withdrawals_subscription_unique").on(
+      table.subscriptionRef,
     ),
   }),
 );

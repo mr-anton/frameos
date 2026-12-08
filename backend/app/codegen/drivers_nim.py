@@ -5,61 +5,6 @@ import re
 
 from app.drivers.drivers import Driver
 
-COMPILATION_MODE_STATIC = "static"
-COMPILATION_MODE_PRECOMPILED = "precompiled"
-DEFAULT_COMPILATION_MODE = COMPILATION_MODE_PRECOMPILED
-VALID_COMPILATION_MODES = {
-    COMPILATION_MODE_STATIC,
-    COMPILATION_MODE_PRECOMPILED,
-}
-
-# Retired 2026-08-16. `shared` built every driver AND every compiled scene as
-# its own `.so`; `shared-scenes` built the drivers into the binary and the
-# scenes as one `scenes.so`. Both handed Nim refs (FrameScene, JsonNode,
-# render contexts) across a `.so` boundary in both directions, and every
-# shared library carries its own ORC runtime — a ref one runtime allocated and
-# the other decref'd crashes the host outright once ORC considers its type
-# cyclic (see docs/todo.md). That is the largest such surface in the tree, it
-# had no known users, and every mode was another row in the deploy matrix.
-#
-# Frames that stored either value still exist, so they map to the mode that
-# gives them the same thing without the hazard: everything compiled into one
-# binary. Note this is a widening, not a downgrade — `static` builds compiled
-# scenes exactly as before, just linked in rather than dlopen'd.
-LEGACY_COMPILATION_MODES = {
-    "shared": COMPILATION_MODE_STATIC,
-    "shared-scenes": COMPILATION_MODE_STATIC,
-}
-
-
-def normalize_compilation_mode(value: str | None) -> str:
-    normalized = (value or DEFAULT_COMPILATION_MODE).strip().lower()
-    if normalized in LEGACY_COMPILATION_MODES:
-        return LEGACY_COMPILATION_MODES[normalized]
-    if normalized not in VALID_COMPILATION_MODES:
-        return DEFAULT_COMPILATION_MODE
-    return normalized
-
-
-def frame_compilation_mode(frame) -> str:
-    if getattr(frame, "mode", None) == "buildroot":
-        buildroot_settings = getattr(frame, "buildroot", None) or {}
-        return normalize_compilation_mode(buildroot_settings.get("compilationMode"))
-    rpios_settings = getattr(frame, "rpios", None) or {}
-    return normalize_compilation_mode(rpios_settings.get("compilationMode"))
-
-
-def compilation_mode_uses_shared_drivers(value: str | None) -> bool:
-    """True when the drivers ship as `.so`s the binary dlopens at startup.
-
-    Only `precompiled` does, and only for drivers: the release binary is one
-    prebuilt artifact, so the panel it talks to has to arrive beside it. Scenes
-    never cross a `.so` boundary any more — under `precompiled` they are
-    interpreted, and a frame with compiled scenes builds `static`.
-    """
-    return normalize_compilation_mode(value) == COMPILATION_MODE_PRECOMPILED
-
-
 def compiled_drivers(drivers: dict[str, Driver]) -> list[Driver]:
     return [driver for driver in drivers.values() if driver.import_path]
 
@@ -326,16 +271,24 @@ proc syncHostDriverContext(host: DriverContext, local: DriverContext) =
 """
 
 
-def write_drivers_nim(
-    drivers: dict[str, Driver],
-    compilation_mode: str = DEFAULT_COMPILATION_MODE,
-) -> str:
-    if compilation_mode_uses_shared_drivers(compilation_mode):
-        return write_shared_drivers_nim(drivers)
-    return write_static_drivers_nim(drivers)
+def write_drivers_nim(drivers: dict[str, Driver]) -> str:
+    """The driver registry the binary loads its panel through.
+
+    Every driver ships as a `.so` the binary dlopens at startup: the release
+    binary is one prebuilt artifact, so the panel it talks to arrives beside
+    it. Drivers linked into a per-frame build went with the source builds
+    (FrameOS 2026.12.0).
+    """
+    return write_shared_drivers_nim(drivers)
 
 
-def write_static_drivers_nim(drivers: dict[str, Driver]) -> str:
+def write_linked_drivers_nim(drivers: dict[str, Driver]) -> str:
+    """A driver registry with every driver linked into the binary.
+
+    What the Android frame's runtime builds with (android-frame/
+    build-runtime-inner.sh through generate_driver_sources.py --linked): one
+    binary carrying its own panel, no `.so`s beside it.
+    """
     imports = []
     vars = []
     init_drivers = []
@@ -480,6 +433,7 @@ type
     earlierRender: DriverEarlierRenderProc
     detectedDisplaySize: DriverDetectedDisplaySizeProc
     panelCanvas: DriverPanelCanvasProc
+    displayBattery: DriverDisplayBatteryProc
     setRenderPalette: DriverSetRenderPaletteProc
     setRenderRotation: DriverSetRenderRotationProc
     toPng: DriverToPngProc
@@ -613,6 +567,10 @@ proc init*(frameOS: FrameOS) =
       # Optional: a `.so` from before it is handed an RGBA image, as before.
       loaded.panelCanvas = loadOptionalSymbol[DriverPanelCanvasProc](library,
           "frameos_driver_panel_canvas")
+      # The charge of a display with a battery of its own
+      # (frameos/driver_render_hint). Optional: a `.so` from before it has none.
+      loaded.displayBattery = loadOptionalSymbol[DriverDisplayBatteryProc](library,
+          "frameos_driver_display_battery")
       # A photo's own dither palette (frameos/utils/asset_colors). Optional:
       # a `.so` from before it keeps the panel's built-in palette.
       loaded.setRenderPalette = loadOptionalSymbol[DriverSetRenderPaletteProc](library,
@@ -673,6 +631,8 @@ proc render*(image: Image, rotation = 0) =
         foldDetectedDisplaySize(unpackDetectedDisplaySize(driver.detectedDisplaySize(driver.instance)))
       if not driver.panelCanvas.isNil:
         unpackPanelCanvas(driver.panelCanvas(driver.instance))
+      if not driver.displayBattery.isNil:
+        foldDisplayBattery(driver.displayBattery(driver.instance).int)
   # Statically linked drivers share this module's hint copy; shared
   # libraries answered through their exported symbol above.
   foldDetectedDisplaySize(takeDetectedDisplaySize())
@@ -791,6 +751,12 @@ proc frameos_driver_panel_canvas*(driver: pointer): uint64 {{.cdecl, exportc, dy
   ## from THIS library's copy of frameos/driver_render_hint. Standing state:
   ## not cleared on read.
   packPanelCanvas()
+
+proc frameos_driver_display_battery*(driver: pointer): cint {{.cdecl, exportc, dynlib.}} =
+  ## Driver -> host: the charge of a display with a battery of its own, read
+  ## since the last call (1 << 16 | onBattery << 8 | percent, 0 for none),
+  ## from THIS library's copy of frameos/driver_render_hint. Cleared on read.
+  takePackedDisplayBattery().cint
 
 proc frameos_driver_set_render_palette*(driver: pointer, colors: ptr cint, count: cint) {{.cdecl, exportc, dynlib.}} =
   ## Host -> driver: the palette the next render dithers against, `count`

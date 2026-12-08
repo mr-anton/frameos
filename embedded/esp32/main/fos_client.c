@@ -65,6 +65,7 @@
 #include "fos_press.h"
 #include "fos_led.h"
 #include "fos_power.h"
+#include "fos_panic_note.h"
 #include "fos_render_pull.h"
 #include "fos_render_relay.h"
 #include "cJSON.h"
@@ -77,6 +78,7 @@
 #include "fos_wake.h"
 #include "fos_wifi.h"
 #include "frameos_display.h"
+#include "usb_disk_panel.h"
 #include "frameos_nim.h"
 #include "fos_log_ring.h"
 #include "fos_commands.h"
@@ -243,6 +245,12 @@ RTC_DATA_ATTR static uint32_t s_pull_refused_until;
 RTC_DATA_ATTR static bool s_sleep_mark_on_glass;
 /* Whether this board can run its scenes (main.c, at boot). */
 static bool s_local_render_capable = false;
+/* The render mode the board booted with. A USB disk has a canvas only where
+ * it renders, made at boot at a size by its memory (main.c): it renders the
+ * way it booted until the restart a change of mode takes. Rendered the other
+ * way, a thin client's 1440x2560 asked an 8 MB board for a 7.4 MB canvas (an
+ * OOM abort, 2026-12-06). */
+static fos_render_mode_t s_boot_render_mode = FOS_RENDER_REMOTE;
 /* Something other than a render drew the panel (fos_client_note_panel_drawn). */
 static bool s_panel_drawn_elsewhere = false;
 /* How long the last good pass took to produce its picture: the scene on
@@ -332,7 +340,11 @@ bool fos_client_last_refresh_skipped(void) { return s_last_refresh_skipped; }
 
 /* ------------------------------------------------- rendering on the server */
 
-void fos_client_set_local_render_capable(bool capable) { s_local_render_capable = capable; }
+void fos_client_set_local_render_capable(bool capable)
+{
+    s_local_render_capable = capable;
+    s_boot_render_mode = fos_config()->render_mode;
+}
 bool fos_client_local_render_capable(void) { return s_local_render_capable; }
 
 const char *fos_client_render_mode_name(void)
@@ -360,6 +372,9 @@ void fos_client_note_panel_drawn(void)
 static bool renders_locally(const fos_config_t *config)
 {
     if (!frameos_nim_available() || !s_local_render_capable) return false;
+    /* A USB disk renders the way it booted, its plane's refusal included:
+     * where it booted a thin client it has no canvas (s_boot_render_mode). */
+    if (fos_display_present() && fos_display_usb_disk()) return s_boot_render_mode == FOS_RENDER_LOCAL;
     if (config->render_mode == FOS_RENDER_LOCAL) return true;
     return fos_render_pull_refused_now((int64_t)__atomic_load_n(&s_pull_refused_until, __ATOMIC_RELAXED),
                                        (int64_t)time(NULL));
@@ -716,10 +731,14 @@ static bool display_state_matches(const fos_display_state_t *a, const fos_displa
  * render is a flash write, which holds off the LCD's scan-out refill (the
  * cache is off) for a visibly jumped frame (the SenseCAP Indicator,
  * 2026-10-25). So on an LCD the hash lives in RAM only: an unchanged render
- * within one boot still skips its copy. */
+ * within one boot still skips its copy. The RLCD's controller is reset at
+ * every boot too (rlcd_st7305.c), so it is the LCDs' case: fos_display_fast.
+ * So is a USB disk: its stick holds no picture at a boot, and the board may
+ * have been moved to another display since (set up at a computer, then
+ * plugged into the EMDX), so its first render always goes in. */
 static bool display_state_persists(void)
 {
-    return !fos_display_is_lcd();
+    return !fos_display_fast() && !fos_display_usb_disk();
 }
 
 static void load_display_state(void)
@@ -990,6 +1009,8 @@ static void process_input_events(void)
     /* A Bluetooth keyboard's keys and a mouse's motion (fos_bt.c): after the
      * glass, before the tick, like it. */
     fos_bt_process_events();
+    /* What the stick did with the last picture, for the plane's log. */
+    if (fos_display_present() && fos_display_usb_disk()) fos_usb_disk_report();
     if (local && frameos_nim_tick()) {
         fos_client_wake_for_events();
     }
@@ -1038,7 +1059,7 @@ static void glass_slot_wait(void)
  * partial-refresh panel, whose pictures are quick. */
 static void key_gather_wait(void)
 {
-    if (fos_display_is_lcd() || fos_display_supports_partial()) return;
+    if (fos_display_fast() || fos_display_supports_partial()) return;
     int64_t quiet_us = fos_key_gather_quiet_us(fos_display_refresh_ms());
     int64_t start = esp_timer_get_time();
     if (!fos_key_gather_goes_on(start, start, fos_buttons_last_edge_us(), quiet_us, fos_buttons_busy())) return;
@@ -1507,6 +1528,9 @@ typedef struct {
     uint8_t sha256[FOS_RENDER_PULL_SHA_LEN];
     uint32_t runs;
     size_t wire_bytes;
+    /* A USB disk's picture: the plane's PNG, handed to the stick
+     * (usb_disk_panel.h) rather than written into a panel buffer. */
+    bool file;
 } remote_pull_t;
 
 /* Where a press on the picture the panel shows does something, as its plane
@@ -1821,7 +1845,7 @@ static esp_err_t remote_pull_header(esp_http_client_event_t *evt)
  * backend set here, else the cloud this frame is enrolled with — the order
  * of the settings pull (fos_settings.c select_source). */
 static int remote_pull_target(char *url, size_t url_len, char *auth, size_t auth_len,
-                              int width, int height, int format)
+                              int width, int height, int format, int rotate)
 {
     const fos_config_t *config = fos_config();
     char base[FOS_URL_LEN];
@@ -1836,7 +1860,7 @@ static int remote_pull_target(char *url, size_t url_len, char *auth, size_t auth
     } else if (!fos_cloud_api_access(base, sizeof(base), frame, sizeof(frame), auth, auth_len)) {
         return FOS_RENDER_PULL_NONE;
     }
-    return fos_render_pull_url(url, url_len, from, frame, width, height, format, fos_rotation())
+    return fos_render_pull_url(url, url_len, from, frame, width, height, format, rotate)
                ? source : FOS_RENDER_PULL_NONE;
 }
 
@@ -1903,16 +1927,137 @@ static bool read_fosb_payload(esp_http_client_handle_t client, pull_inflater_t *
 /* One request of a pull, `body` (the relay's, NULL for none) as a POST, and
  * without the If-None-Match when `whole` (a delta that did not check out).
  * See fetch_remote_bitmap. */
+/* A USB disk the plane draws for (render_mode remote): the stick serves the
+ * plane's PNG as it is (docs/server-rendering.md "A USB disk"), the scene
+ * upright at the frame's size, and the display scales and dithers it. The
+ * ETag of the picture the stick serves, for the next pull's If-None-Match. */
+static char s_usb_file_etag[FOS_RENDER_PULL_ETAG_LEN] = "";
+static int s_usb_file_source = FOS_RENDER_PULL_NONE;
+
+static bool usb_disk_file_mode(void)
+{
+    return fos_display_present() && fos_display_usb_disk();
+}
+
+/* How big a PNG this board takes: the largest PSRAM block, less what the
+ * stick and the TLS around it need. The stick holds the picture it serves
+ * until the next one is in, so two are alive for a moment. */
+static size_t usb_disk_file_max(void)
+{
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t margin = 256u * 1024u;
+    return largest > margin ? largest - margin : 0;
+}
+
+static void usb_disk_file_free(void *bytes)
+{
+    heap_caps_free(bytes);
+}
+
+/* Why a USB disk's picture was not taken, in the frame's log: its console
+ * says it too, but a stick board's USB is the stick, so nobody reads that. */
+static void log_usb_disk_file_refused(const char *reason, long long bytes)
+{
+    char line[128];
+    snprintf(line, sizeof(line), "{\"event\":\"usb_disk:refused\",\"source\":\"esp32\",\"reason\":\"%s\",\"bytes\":%lld}",
+             reason, bytes);
+    frameos_nim_log_hook(line);
+}
+
+/* The PNG of a 200 into PSRAM and onto the stick. Its size as the answer
+ * states it, or, where it states none (sent in chunks: the cloud behind
+ * Cloudflare does), read to its end into room for the largest picture this
+ * board takes, and the rest of that room given back. */
+static bool usb_disk_take_file(esp_http_client_handle_t client, remote_pull_t *pull, size_t max)
+{
+    int64_t stated = esp_http_client_get_content_length(client);
+    if (stated > 0 && (uint64_t)stated > max) {
+        ESP_LOGE(TAG, "pull: a USB disk's picture of %lld bytes, %u at most", (long long)stated, (unsigned)max);
+        log_usb_disk_file_refused("too-large", (long long)stated);
+        return false;
+    }
+    size_t room = stated > 0 ? (size_t)stated : max;
+    uint8_t *bytes = room > 0 ? heap_caps_malloc(room, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
+    if (!bytes) {
+        ESP_LOGE(TAG, "pull: no room for a %u byte picture", (unsigned)room);
+        log_usb_disk_file_refused("no-room", (long long)room);
+        return false;
+    }
+    size_t got = 0;
+    bool whole;
+    if (stated > 0) {
+        whole = read_answer(client, bytes, room);
+        got = whole ? room : 0;
+    } else {
+        int r;
+        while (got < room && (r = esp_http_client_read(client, (char *)bytes + got, (int)(room - got))) > 0) {
+            got += (size_t)r;
+        }
+        /* In chunks, the last one says it is the last. An answer with neither
+         * a size nor chunks is read to its close but never complete: refused
+         * as ended-early. */
+        whole = esp_http_client_is_complete_data_received(client);
+        if (!whole && got == room) {
+            ESP_LOGE(TAG, "pull: a USB disk's picture over %u bytes", (unsigned)max);
+            log_usb_disk_file_refused("too-large", (long long)got);
+            heap_caps_free(bytes);
+            return false;
+        }
+        if (whole && got > 8 && got < room) {
+            uint8_t *fitted = heap_caps_realloc(bytes, got, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (fitted) bytes = fitted;
+        }
+    }
+    /* A PNG starts with its signature and ends with its IEND chunk (its
+     * length, its name, its CRC): a picture cut short is never put on the
+     * stick, however the answer came. */
+    static const uint8_t png[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    bool ended = whole && got >= 20 && memcmp(bytes + got - 8, "IEND", 4) == 0;
+    if (!ended || memcmp(bytes, png, sizeof(png)) != 0) {
+        ESP_LOGE(TAG, "pull: the plane's picture is no PNG, or it ended early");
+        log_usb_disk_file_refused(ended ? "not-png" : "ended-early", (long long)got);
+        heap_caps_free(bytes);
+        return false;
+    }
+    pull->wire_bytes = got;
+    if (!fos_usb_disk_show_file(bytes, got, "png", usb_disk_file_free)) {
+        ESP_LOGE(TAG, "pull: the USB disk is not running");
+        log_usb_disk_file_refused("stick-stopped", (long long)got);
+        heap_caps_free(bytes);
+        return false;
+    }
+    if (strlen(pull->etag) > 0) {
+        strlcpy(s_usb_file_etag, pull->etag, sizeof(s_usb_file_etag));
+        s_usb_file_source = pull->source;
+    } else {
+        s_usb_file_etag[0] = '\0';
+    }
+    return true;
+}
+
 static esp_err_t pull_remote_bitmap(uint8_t *buf, size_t buf_len, remote_pull_t *pull, const char *body,
                                     size_t body_len, bool whole)
 {
     int width = fos_display_present() ? fos_display_width() : 800;
     int height = fos_display_present() ? fos_display_height() : 480;
     int want_format = fos_display_present() ? (int)fos_display_format() : FOS_PIXEL_1BPP;
+    int rotate = fos_rotation();
+    if (fos_display_usb_disk()) {
+        /* A USB disk's display is its own shape and the frame's rotation
+         * turns the scene, as on every panel: its buffer is the scene's
+         * shape (main.c), so the pull names the display's and the turn, and
+         * the plane hands over the picture turned into it (docs/usb-disk.md). */
+        rotate = fos_config()->rotate % 360;
+        if (rotate == 90 || rotate == 270) {
+            int side = width;
+            width = height;
+            height = side;
+        }
+    }
 
     char url[FOS_URL_LEN + 192];
     char auth[FOS_CLOUD_TOKEN_LEN + 16];
-    pull->source = remote_pull_target(url, sizeof(url), auth, sizeof(auth), width, height, want_format);
+    pull->source = remote_pull_target(url, sizeof(url), auth, sizeof(auth), width, height, want_format, rotate);
     if (pull->source == FOS_RENDER_PULL_NONE) {
         ESP_LOGW(TAG, "pull: no plane");
         return ESP_ERR_INVALID_STATE;
@@ -1922,15 +2067,24 @@ static esp_err_t pull_remote_bitmap(uint8_t *buf, size_t buf_len, remote_pull_t 
     }
     /* The picture the panel shows, by the hash of what it shows: an
      * unchanged one comes back as a 304, no download and no refresh. */
+    bool file = usb_disk_file_mode();
+    pull->file = file;
     load_display_state();
     const char *if_none_match = whole ? NULL : fos_render_pull_if_none_match(
         &s_pull_shown, pull->source, s_display_state_valid ? s_display_state.sha256 : NULL,
         panel_overlay_pending());
+    if (file) {
+        /* What the stick serves, while it serves it. */
+        fos_usb_disk_status_t stick;
+        fos_usb_disk_status(&stick);
+        if_none_match = !whole && stick.number > 0 && s_usb_file_etag[0] && s_usb_file_source == pull->source
+            ? s_usb_file_etag : NULL;
+    }
     /* Version 2 when the inflater fits in PSRAM: deflated, and as what
      * changed since the picture If-None-Match names, which this buffer holds
      * (the hash checks it once written). Not from a C3's internal heap, which
      * the TLS handshake to the cloud lives on; its pictures are 48 KB. */
-    pull_inflater_t *inflater = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0
+    pull_inflater_t *inflater = !file && heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0
         ? heap_caps_malloc(sizeof(pull_inflater_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
         : NULL;
 
@@ -1950,6 +2104,13 @@ static esp_err_t pull_remote_bitmap(uint8_t *buf, size_t buf_len, remote_pull_t 
     esp_http_client_set_header(client, "Authorization", auth);
     if (if_none_match) esp_http_client_set_header(client, "If-None-Match", if_none_match);
     if (inflater) esp_http_client_set_header(client, FOS_FOSB_VERSION_HEADER, "2");
+    size_t file_max = file ? usb_disk_file_max() : 0;
+    char file_max_text[16];
+    if (file) {
+        snprintf(file_max_text, sizeof(file_max_text), "%u", (unsigned)file_max);
+        esp_http_client_set_header(client, FOS_PICTURE_HEADER, "png");
+        esp_http_client_set_header(client, FOS_PICTURE_MAX_HEADER, file_max_text);
+    }
     /* What a scene here would have heard (the relay): the same pull, as a
      * POST carrying it. */
     if (body) {
@@ -1991,6 +2152,13 @@ static esp_err_t pull_remote_bitmap(uint8_t *buf, size_t buf_len, remote_pull_t 
     }
 
     pull->outcome = FOS_RENDER_PULL_FAILED;
+    if (file) {
+        if (usb_disk_take_file(client, pull, file_max)) {
+            pull->outcome = FOS_RENDER_PULL_PICTURE;
+            err = ESP_OK;
+        }
+        goto done;
+    }
     uint8_t raw[FOS_FOSB_V2_HEADER_LEN];
     fos_fosb_header_t header = {0};
     bool header_ok = read_answer(client, raw, FOS_FOSB_HEADER_LEN) && fos_fosb_header(raw, &header) &&
@@ -2686,34 +2854,23 @@ static bool serve_link(const fos_config_t *config)
 static void push_status_info(void)
 {
     fos_config_t *config = fos_config();
-    char name[2 * FOS_STR_LEN];
-    char panel[2 * FOS_STR_LEN];
-    char cloud_url[2 * FOS_URL_LEN];
-    char backend_url[2 * FOS_URL_LEN];
-    fos_json_escape(config->hostname, name, sizeof(name));
-    fos_json_escape(config->panel, panel, sizeof(panel));
-    /* The hotspot's facts are not here: while it is up the portal's own
-     * screen shows (show_portal_screen). */
-    bool portal = fos_wifi_state() == FOS_WIFI_PORTAL;
-    fos_json_escape(config->cloud_url, cloud_url, sizeof(cloud_url));
-    fos_json_escape(config->backend_url, backend_url, sizeof(backend_url));
     const esp_app_desc_t *app = esp_app_get_description();
-
-    /* Worst case of every %s below plus the fixed JSON: gcc's
-     * -Wformat-truncation wants the destination to hold it outright. */
-    char info[sizeof(name) + sizeof(panel) + sizeof(cloud_url) + sizeof(backend_url) +
-              4 * 64 + 256];
-    snprintf(info, sizeof(info),
-             "{\"name\":\"%s\",\"panel\":\"%s\",\"ip\":\"%s\","
-             "\"cloud_url\":\"%s\",\"cloud_state\":\"%s\",\"cloud_connected\":%s,"
-             "\"backend_url\":\"%s\",\"version\":\"%s\",\"setup_on_screen\":%s}",
-             name, panel, portal ? "" : fos_wifi_ip(),
-             cloud_url, fos_cloud_state_name(), fos_cloud_ws_connected() ? "true" : "false",
-             backend_url, app ? app->version : "",
-             /* main.c's touch_setup: no portal, the settings panel instead
-              * (fos_wake_wifi_plan), on every wake. */
-             fos_touch_present() ? "true" : "false");
-    frameos_nim_set_status_info(info);
+    fos_status_info_t info = {
+        .name = config->hostname,
+        .panel = config->panel,
+        /* The hotspot's facts are not here: while it is up the portal's own
+         * screen shows (show_portal_screen). */
+        .ip = fos_wifi_state() == FOS_WIFI_PORTAL ? "" : fos_wifi_ip(),
+        .cloud_url = config->cloud_url,
+        .cloud_state = fos_cloud_state_name(),
+        .backend_url = config->backend_url,
+        .version = app ? app->version : "",
+        .cloud_connected = fos_cloud_ws_connected(),
+        /* main.c's touch_setup: no portal, the settings panel instead
+         * (fos_wake_wifi_plan), on every wake. */
+        .setup_on_screen = fos_touch_present(),
+    };
+    frameos_nim_set_status_info(&info);
 }
 
 /* ------------------------------------------------- the local network access code */
@@ -3511,9 +3668,11 @@ static esp_err_t render_once(bool quiet)
      * the runtime here, when there is one. */
     remote_pull_t pull = {0};
     bool pulled_unchanged = false;
+    /* A USB disk's plane sends a PNG the stick serves: no panel buffer. */
+    bool file_pass = !local_render && usb_disk_file_mode();
     if (!local_render) {
-        buf = fos_framebuffer_acquire(buf_len);
-        if (!buf) {
+        buf = file_pass ? NULL : fos_framebuffer_acquire(buf_len);
+        if (!buf && !file_pass) {
             /* Free bytes alone never explained this failure — a C3 with 120 KB
              * free and a largest block of 16 KB cannot hold 96000 contiguous
              * bytes. Print what actually decides it. */
@@ -3553,7 +3712,9 @@ static esp_err_t render_once(bool quiet)
             relay_unlock();
             if (held) log_relay_dropped(held, "refused");
         }
-        if (pull.outcome == FOS_RENDER_PULL_REFUSED && s_local_render_capable && frameos_nim_available()) {
+        /* Not a USB disk's: it has no canvas while its plane draws (main.c). */
+        if (pull.outcome == FOS_RENDER_PULL_REFUSED && s_local_render_capable && frameos_nim_available() &&
+            !file_pass) {
             note_pull_refused(pull.code);
             fos_framebuffer_release(buf);
             buf = NULL;
@@ -3654,7 +3815,7 @@ static esp_err_t render_once(bool quiet)
      * controller keeps the picture and skips an unchanged one itself. */
     bool state_waits = local_render && fos_display_supports_partial() && fos_input_hold_engaged(&s_input_hold);
     /* A version 2 pull checked the buffer against the plane's hash already. */
-    bool rendered_state_valid = err == ESP_OK && !pulled_unchanged && fos_display_present() &&
+    bool rendered_state_valid = err == ESP_OK && !pulled_unchanged && !file_pass && fos_display_present() &&
         !fos_display_is_lcd() && !(state_waits && fos_display_keeps_picture()) &&
         display_state_for_buffer_sha(buf, buf_len, width, height, format,
                                      !local_render && pull.sha_checked ? pull.sha256 : NULL, &rendered_state);
@@ -3667,7 +3828,7 @@ static esp_err_t render_once(bool quiet)
      * taken before it goes on. */
     lan_overlay_t lan_overlay = {0};
     notice_overlay_t notice = {0};
-    if (err == ESP_OK && !pulled_unchanged && fos_display_present()) {
+    if (err == ESP_OK && !pulled_unchanged && !file_pass && fos_display_present()) {
         char lan_code[FOS_LAN_ACCESS_CODE_LEN + 1];
         bool lan_due = lan_overlay_due(lan_code);
         bool notice_due = s_notice_pending;
@@ -3686,7 +3847,20 @@ static esp_err_t render_once(bool quiet)
         if (in_panel && (lan_overlay.drawn || notice.drawn)) fos_display_mark_written(buf);
     }
     bool overlay_drawn = lan_overlay.drawn || notice.drawn;
-    if (err == ESP_OK && fos_display_present()) {
+    if (err == ESP_OK && file_pass) {
+        /* The stick serves the plane's picture already (a 304: the one it
+         * serves); the display copies it in its own time. */
+        skipped_refresh = pulled_unchanged;
+        s_last_refresh_skipped = pulled_unchanged;
+        refresh = pulled_unchanged ? "skipped" : "updated";
+        if (!pulled_unchanged) strlcpy(s_refresh_scene_id, s_remote_scene, sizeof(s_refresh_scene_id));
+        if (!quiet) {
+            log_render_event("render:device", scene_id, scene_name, pulled_unchanged ? "skipped" : "refreshing",
+                             "display", mode, refresh, pulled_unchanged ? "unchanged" : "", render_attempt,
+                             (esp_timer_get_time() - start) / 1000, width, height, format, pull.wire_bytes,
+                             ESP_OK);
+        }
+    } else if (err == ESP_OK && fos_display_present()) {
         load_display_state();
         if (pulled_unchanged || (!overlay_drawn && rendered_state_valid && s_display_state_valid &&
                                  display_state_matches(&rendered_state, &s_display_state))) {
@@ -3818,7 +3992,9 @@ static esp_err_t render_once(bool quiet)
         s_last_scene_ms = framebuffer_ms;
         /* A render without the notice took it off the panel. */
         if (!notice.drawn && !skipped_refresh) notice_left_glass();
-        if (pulled_unchanged) {
+        if (file_pass) {
+            /* No picture of the panel's here: the plane has it. */
+        } else if (pulled_unchanged) {
             /* No new bytes. The preview keeps the picture when the buffer still
              * holds it (the reservation, lent to this pull and not written:
              * its bytes are the last picture's until someone writes them). */
@@ -3894,7 +4070,7 @@ static esp_err_t render_once(bool quiet)
          * looking and fetches the image with image_get if so. */
         fos_cloud_announce_render(scene_id);
     }
-    if (err == ESP_OK && !quiet && picture_push_wanted(scene_id)) {
+    if (err == ESP_OK && !quiet && !file_pass && picture_push_wanted(scene_id)) {
         /* Also on a skipped refresh: the last push may have failed. */
         if (s_link_on) {
             link_publish_picture(scene_id);
@@ -4458,7 +4634,12 @@ static void client_task(void *arg)
         force_render = button_wake;
         if (button_wake || fos_touch_woke_chip()) note_input_awake();
         fos_json_escape(wake_label, label_esc, sizeof(label_esc));
-        char line[192];
+        /* Read and cleared at every boot; said after a panic only (a power cycle
+         * may leave RTC memory as it was). */
+        const char *panic_note = fos_panic_note_take();
+        esp_reset_reason_t reset = esp_reset_reason();
+        if (reset != ESP_RST_PANIC && reset != ESP_RST_INT_WDT && reset != ESP_RST_TASK_WDT) panic_note = "";
+        char line[448];
         if (button_wake) {
             /* `mask`: every pad the wake reported low. One bit, and the pin
              * is beyond dispute; a label dispute (E1004, 2026-10-12: "I
@@ -4469,8 +4650,8 @@ static void client_task(void *arg)
                      (unsigned long long)fos_buttons_wake_mask());
         } else {
             snprintf(line, sizeof(line),
-                     "{\"event\":\"wake\",\"source\":\"esp32\",\"cause\":\"%s\"}",
-                     wake_cause_name());
+                     "{\"event\":\"wake\",\"source\":\"esp32\",\"cause\":\"%s\"%s}",
+                     wake_cause_name(), panic_note);
         }
         frameos_nim_log_hook(line);
         /* The verdict of an OTA that restarted the chip before its line
@@ -4540,7 +4721,7 @@ static void client_task(void *arg)
          * in front of every isolated tap's render (docs/perf-todo.md). A
          * command that arrives with the tap lands one frame later. */
         bool pulls_after_render = housekeeping && force_render && s_scene_render &&
-                                  (fos_display_is_lcd() || fos_display_supports_partial());
+                                  (fos_display_fast() || fos_display_supports_partial());
         /* A boot that draws before the network does so on its first pass
          * too: the scenes, settings and commands pulls (three round trips,
          * and the join they wait on) went in front of the picture a tap
@@ -4997,12 +5178,13 @@ static void client_task(void *arg)
             interval = FOS_BATTERY_CRITICAL_SLEEP_SEC;
         }
 
-        /* A scene that asks for frames faster than once a second, on an LCD:
-         * paced in microseconds from here, the whole-second sleep below
-         * skipped (fos_animation.h). */
+        /* A scene that asks for frames faster than once a second, on an LCD
+         * (the RLCD's 1-bit glass too: fos_display_fast): paced in
+         * microseconds from here, the whole-second sleep below skipped
+         * (fos_animation.h). */
         bool animate = renders_locally(config) &&
                        !battery_critical && !s_render_paused_for_memory &&
-                       fos_animation_wanted(scene_interval, fos_display_is_lcd(), deep_sleep_now);
+                       fos_animation_wanted(scene_interval, fos_display_fast(), deep_sleep_now);
         if (fos_animation_update(&s_anim, animate, scene_interval, esp_timer_get_time())) {
             if (s_anim.active) {
                 log_animation("start", false);

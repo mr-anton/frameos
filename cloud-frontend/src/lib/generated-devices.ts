@@ -489,6 +489,12 @@ export const piDeviceGroups: DeviceGroup[] = [
         "height": 480
       },
       {
+        "value": "waveshare.EPD_3in97_SSD2677",
+        "label": "Good Display 3.97\" 800x480 Black/White (ESP32, SSD2677)",
+        "width": 800,
+        "height": 480
+      },
+      {
         "value": "waveshare.EPD_4in0e",
         "label": "Waveshare 4.0\" (E) 600x400 Spectra 6 Color",
         "width": 400,
@@ -863,6 +869,12 @@ export const piDeviceGroups: DeviceGroup[] = [
         "label": "ST7789 2.8\" IPS LCD 320x240 (ESP32 SPI, Elecrow CrowPanel Advance 2.8\")",
         "width": 320,
         "height": 240
+      },
+      {
+        "value": "rlcd.st7305_400x300",
+        "label": "ST7305 4.2\" reflective LCD 400x300 Black/White (ESP32 SPI, Waveshare ESP32-S3-RLCD-4.2)",
+        "width": 400,
+        "height": 300
       }
     ]
   }
@@ -1102,6 +1114,11 @@ export const esp32Panels: { key: string; label: string; pictureBytes: number }[]
     "pictureBytes": 48000
   },
   {
+    "key": "EPD_3in97_SSD2677",
+    "label": "Good Display 3.97\" 800x480 Black/White (SSD2677)",
+    "pictureBytes": 48000
+  },
+  {
     "key": "EPD_4in0e",
     "label": "Waveshare 4.0\" (E) 600x400 Spectra 6 Color",
     "pictureBytes": 120000
@@ -1325,6 +1342,11 @@ export const esp32Panels: { key: string; label: string; pictureBytes: number }[]
     "key": "EPD_13in3e",
     "label": "Waveshare 13.3\" (E) 1600x1200 Spectra 6 Color",
     "pictureBytes": 960000
+  },
+  {
+    "key": "USB_DISK",
+    "label": "USB disk 1920x1080 for a display that shows a USB stick (ESP32-S3)",
+    "pictureBytes": 4147200
   }
 ]
 

@@ -240,7 +240,7 @@ describe("lintScenes", () => {
   });
 
   it("accepts one refreshInterval role on a numeric field and rejects the rest", () => {
-    const seconds = { name: "seconds", role: "refreshInterval", type: "float", value: "600" };
+    const seconds = { name: "seconds", role: "refreshInterval", type: "float", value: 600 };
     expect(messages([scene({ fields: [seconds] })])).toEqual({ errors: [], warnings: [] });
 
     expect(
@@ -268,7 +268,7 @@ describe("lintScenes", () => {
   });
 
   it("accepts one fullScreen role on a boolean field and rejects the rest", () => {
-    const full = { name: "fullScreen", role: "fullScreen", type: "boolean", value: "true", access: "public" };
+    const full = { name: "fullScreen", role: "fullScreen", type: "boolean", value: true, access: "public" };
     expect(messages([scene({ fields: [full] })])).toEqual({ errors: [], warnings: [] });
     expect(messages([scene({ settings: { fullScreen: true } })])).toEqual({ errors: [], warnings: [] });
     expect(
@@ -280,8 +280,8 @@ describe("lintScenes", () => {
   });
 
   it("accepts one renderScale role and a settings.renderScale up to 4", () => {
-    const zoom = { name: "zoom", role: "renderScale", type: "float", value: "1.5" };
-    const seconds = { name: "seconds", role: "refreshInterval", type: "float", value: "600" };
+    const zoom = { name: "zoom", role: "renderScale", type: "float", value: 1.5 };
+    const seconds = { name: "seconds", role: "refreshInterval", type: "float", value: 600 };
     expect(messages([scene({ fields: [zoom, seconds] })])).toEqual({ errors: [], warnings: [] });
     expect(messages([scene({ settings: { renderScale: 2 } })])).toEqual({ errors: [], warnings: [] });
     expect(messages([scene({ settings: { renderScale: 0 } })])).toEqual({ errors: [], warnings: [] });
@@ -317,14 +317,14 @@ describe("lintScenes", () => {
       errors: [],
       warnings: [expect.stringContaining("is not used as the refresh interval")],
     });
-    expect(messages([scene({ fields: [{ ...named, type: "integer", value: "60" }] })])).toEqual({
+    expect(messages([scene({ fields: [{ ...named, type: "integer", value: 60 }] })])).toEqual({
       errors: [],
       warnings: [],
     });
     // Another field has the role: the name is free for whatever the scene wants
     expect(
       messages([
-        scene({ fields: [named, { name: "seconds", role: "refreshInterval", type: "float", value: "600" }] }),
+        scene({ fields: [named, { name: "seconds", role: "refreshInterval", type: "float", value: 600 }] }),
       ]),
     ).toEqual({ errors: [], warnings: [] });
   });
@@ -754,6 +754,23 @@ describe("lintScenes", () => {
     expect(messages([markup]).errors).toEqual([expect.stringContaining("SVG root needs a viewBox attribute")]);
   });
 
+  it("lints a scene that is one app as the app it is", () => {
+    const jsx =
+      "export function get(app, context) {\n  const w = context.imageWidth\n  return <svg viewBox={`0 0 ${w} ${w}`} width={w} height={w} />\n}";
+    const { apps } = withDrawingApp({ "app.tsx": jsx });
+    const oneApp = { app: "dial", apps, fields: [], id: "scene-1", name: "Dial", settings: { execution: "interpreted" } };
+    expect(messages([oneApp])).toEqual({ errors: [], warnings: [] });
+    // Its app's code is still read: markup built as a string is still steered to JSX.
+    const { apps: markupApps } = withDrawingApp({
+      "app.ts": "export function get() { return frameos.svg('<svg><rect/></svg>') }",
+    });
+    expect(messages([{ ...oneApp, apps: markupApps }]).errors).toEqual([
+      expect.stringContaining("SVG root needs a viewBox attribute"),
+    ]);
+    // `app` must name one of the scene's own apps: anything else is a scene with nothing to render.
+    expect(messages([{ ...oneApp, app: "render/text" }]).errors.length).toBeGreaterThan(0);
+  });
+
   it("reads no app test file: its fixtures never reach a frame", () => {
     const tested = withDrawingApp({
       "app.tsx":
@@ -850,7 +867,11 @@ describe("lintScenes", () => {
     let totalWarnings = 0;
     for (const example of exampleScenes()) {
       const result = lintScenes(example.scenes);
-      totalWarnings += result.warnings.length;
+      // The samples keep their values as text (every runtime reads it); the
+      // typed form is what the lint asks of new scenes.
+      totalWarnings += formatLintIssues(result.warnings).filter(
+        (warning) => !warning.includes("default should be written"),
+      ).length;
       if (result.errors.length > 0) {
         unexpected.push(`${example.slug}: ${formatLintIssues(result.errors).join(" | ")}`);
       }

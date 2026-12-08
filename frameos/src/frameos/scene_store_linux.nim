@@ -38,6 +38,7 @@ import frameos/cloud/link_state
 import frameos/server/api
 from frameos/scenes import UPLOADED_SCENES_JSON_PATH, shownSceneId
 import frameos/scene_store_hooks
+import frameos/scene_app
 import frameos/utils/http_client
 import frameos/utils/strict_json
 from frameos/upgrade import installedFrameOSVersion
@@ -176,8 +177,15 @@ proc readOrigins(): seq[Origin] =
       if origin.store.len > 0:
         result.add origin
 
+proc storeScenesUrl*(base, store: string): string =
+  ## Where a store scene's scenes.json is. `app=1`: this runtime reads a
+  ## scene that is one app (docs/scene-apps.md), so it asks for it as it is
+  ## written; the store hands anyone who does not ask the graph it stands
+  ## for. The ESP32 asks the same (main/fos_store.c `install_here`).
+  base & "/api/store/scenes/" & encodeUrl(store) & "/scenes.json?app=1"
+
 proc storeScenes(store: string): tuple[scenes: seq[JsonNode], error: string] =
-  let (body, error) = get(storeBase() & "/api/store/scenes/" & encodeUrl(store) & "/scenes.json", ScenesMaxBytes)
+  let (body, error) = get(storeScenesUrl(storeBase(), store), ScenesMaxBytes)
   if error.len > 0:
     return (@[], error)
   for scene in parseJson(body).getElems():
@@ -213,7 +221,7 @@ proc scenesAskForRed*(scenes: openArray[JsonNode]): bool =
       for app in apps.fields.values:
         if asksForRed(app{"sources"}):
           return true
-    for node in scene{"nodes"}.getElems():
+    for node in sceneNodes(scene).getElems():
       if node{"type"}.getStr() != "app":
         continue
       if asksForRed(node{"data", "sources"}):

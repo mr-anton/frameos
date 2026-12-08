@@ -1,4 +1,4 @@
-import { sceneRequiresCompilation } from "@frameos-cloud/scene-convert";
+import { sceneCarriesNim } from "@frameos-cloud/scene-convert";
 import { sceneAccessFlags, scenesAppConfigProblem } from "../../../../../frontend/src/utils/sceneAccess";
 import { sceneNeeds } from "../../../../../frontend/src/utils/sceneNeeds";
 import { isBrokenLayout } from "../../../../../frontend/src/utils/sceneLayoutRule";
@@ -25,6 +25,7 @@ export const maxSceneZipBytes = 8 * 1024 * 1024;
 // The uncompressed-size and entry caps live with the bounded extractor
 // (zip-bounded.ts) that enforces them on the bytes actually inflated.
 export { maxSceneZipEntries, maxSceneZipUncompressedBytes } from "./zip-bounded";
+import { sceneNodes } from "../../../../../frontend/src/utils/sceneApp";
 export const maxPreviewImageBytes = 4 * 1024 * 1024;
 export const maxImagesPerScene = 10;
 export const maxScenesPerAccount = 200;
@@ -137,12 +138,14 @@ export function sanitizeTagCandidates(value: unknown): string[] {
 // the store (scene-origin.ts).
 export const riskFlagShell = "shell";
 
-// The scenes that would force a source build on a self-hosted frame and that
-// no cloud frame can run at all: Nim code nodes with no codeJS, Nim app
-// sources with no JS sibling, source nodes, or an explicit
-// settings.execution = "compiled". The store refuses them at publish and at
-// assign, naming the converter (docs/nim-to-js-conversion.md).
-export function compiledSceneNames(scenes: unknown): string[] {
+// The scenes that still carry Nim, which nothing runs since compiled scenes
+// were removed in FrameOS 2026.12.0: Nim code nodes with no codeJS, Nim app
+// sources with no JS sibling, source nodes (sceneCarriesNim, pinned by
+// docs/scene-nim-fixtures.json). An old `settings.execution: "compiled"`
+// stamp alone is nothing to refuse: such a scene runs as it is. The store
+// refuses them at publish and at assign, naming the converter
+// (docs/nim-to-js-conversion.md).
+export function nimSceneNames(scenes: unknown): string[] {
   if (!Array.isArray(scenes)) {
     return [];
   }
@@ -151,17 +154,16 @@ export function compiledSceneNames(scenes: unknown): string[] {
     if (!scene || typeof scene !== "object" || typeof (scene as { id?: unknown }).id !== "string") {
       continue;
     }
-    const record = scene as { id: string; name?: unknown; settings?: unknown };
-    const explicit = (record.settings as { execution?: unknown } | undefined)?.execution;
-    if (explicit === "compiled" || sceneRequiresCompilation(record as Parameters<typeof sceneRequiresCompilation>[0])) {
+    const record = scene as { id: string; name?: unknown };
+    if (sceneCarriesNim(record as Parameters<typeof sceneCarriesNim>[0])) {
       names.push(typeof record.name === "string" && record.name.trim() ? record.name.trim() : record.id);
     }
   }
   return names;
 }
 
-export const compiledSceneHint =
-  "Legacy compiled scenes (Nim code nodes, Nim apps) cannot run on a cloud frame. Convert it to an interpreted scene at /nim-converter (docs/nim-to-js-conversion.md) and publish the result.";
+export const nimSceneHint =
+  "This scene carries Nim, which nothing runs since compiled scenes were removed in FrameOS 2026.12.0. Convert it to an interpreted scene at /nim-converter (docs/nim-to-js-conversion.md) first, and publish the result.";
 
 // The icon a store listing shows for a pack (docs/scene-icons.md): its main
 // scene's `settings.icon` (the scene marked default, else the first: the one
@@ -209,10 +211,7 @@ export function extractAppKeywords(scenes: unknown): string[] {
     return [];
   }
   for (const scene of scenes) {
-    const nodes = (scene as { nodes?: unknown } | null)?.nodes;
-    if (!Array.isArray(nodes)) {
-      continue;
-    }
+    const nodes = sceneNodes(scene);
     for (const node of nodes) {
       const data = (node as { data?: unknown } | null)?.data;
       const keyword = (data as { keyword?: unknown } | null)?.keyword;
@@ -472,8 +471,8 @@ export function slugSuffix() {
 
 export type ValidatedSceneZip = {
   appKeywords: string[];
-  /** Names of scenes on the legacy compiled path (Nim the interpreter cannot run). */
-  compiledScenes: string[];
+  /** Names of scenes that carry Nim, which nothing runs (nimSceneNames). */
+  nimScenes: string[];
   frameosVersion: string | undefined;
   imageHeight: number | undefined;
   imageWidth: number | undefined;
@@ -592,7 +591,7 @@ export function validateSceneZip(content: Buffer): SceneZipValidation {
     ok: true,
     value: {
       appKeywords: extractAppKeywords(scenes),
-      compiledScenes: compiledSceneNames(scenes),
+      nimScenes: nimSceneNames(scenes),
       frameosVersion: normalizeFrameosVersion(record.frameosVersion),
       icon: listingIconOf(scenes),
       imageHeight: dimension(record.imageHeight),

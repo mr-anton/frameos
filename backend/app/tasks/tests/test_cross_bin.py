@@ -105,64 +105,6 @@ async def test_generate_remote_build_dir_constructs_versioned_command(
 
 
 @pytest.mark.asyncio
-async def test_build_target_plans_then_builds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    cross_module = load_cross_module()
-    binary_path = tmp_path / "frameos-bin"
-    binary_path.write_bytes(b"frameos")
-
-    class FakeFrameDeployer:
-        def __init__(self, db, redis, frame, nim_path, temp_dir):
-            self.db = db
-            self.redis = redis
-            self.frame = frame
-            self.nim_path = nim_path
-            self.temp_dir = temp_dir
-            self.build_id = "build12345678"
-
-    class FakeBinaryBuilder:
-        last_plan_kwargs = None
-        last_build_plan = None
-
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-        async def plan_build(self, **kwargs):
-            FakeBinaryBuilder.last_plan_kwargs = kwargs
-            return SimpleNamespace(marker="plan", compilation_mode=kwargs.get("compilation_mode") or "static")
-
-        async def build(self, plan):
-            FakeBinaryBuilder.last_build_plan = plan
-            return SimpleNamespace(
-                binary_path=str(binary_path),
-                driver_library_paths=[],
-                driver_library_names=[],
-            )
-
-    monkeypatch.setattr("backend.app.tasks._frame_deployer.FrameDeployer", FakeFrameDeployer)
-    monkeypatch.setattr("backend.app.tasks.binary_builder.FrameBinaryBuilder", FakeBinaryBuilder)
-    monkeypatch.setattr("backend.app.tasks.utils.find_nim_v2", lambda: "/tmp/nim")
-
-    frameos_root = tmp_path / "frameos"
-    artifacts_dir = tmp_path / "artifacts"
-    frameos_root.mkdir()
-    (frameos_root / "versions.json").write_text('{"remote":"2026.5.14"}\n', encoding="utf-8")
-
-    destination = await cross_module.build_target("debian-trixie-amd64", frameos_root, artifacts_dir)
-
-    assert FakeBinaryBuilder.last_plan_kwargs is not None
-    assert FakeBinaryBuilder.last_plan_kwargs["allow_cross_compile"] is True
-    assert FakeBinaryBuilder.last_plan_kwargs["force_cross_compile"] is True
-    assert FakeBinaryBuilder.last_plan_kwargs["target_override"].arch == "amd64"
-    assert FakeBinaryBuilder.last_plan_kwargs["target_override"].distro == "debian"
-    assert FakeBinaryBuilder.last_plan_kwargs["target_override"].version == "trixie"
-    assert getattr(FakeBinaryBuilder.last_build_plan, "marker", None) == "plan"
-    assert destination.exists()
-    assert destination.read_bytes() == b"frameos"
-    metadata = json.loads((artifacts_dir / "debian-trixie-amd64" / "metadata.json").read_text(encoding="utf-8"))
-    assert metadata["compilation_mode"] == "static"
-
-
-@pytest.mark.asyncio
 async def test_build_release_target_uses_runtime_filtered_driver_catalog(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -215,11 +157,11 @@ async def test_build_release_target_uses_runtime_filtered_driver_catalog(
             return str(Path(self.temp_dir) / "build_release12345.tar.gz")
 
         @staticmethod
-        def driver_library_paths(build_dir, _drivers, _compilation_mode):
+        def driver_library_paths(build_dir, _drivers):
             return [str(Path(build_dir) / "drivers" / "httpUpload" / "httpUpload.so")]
 
         @staticmethod
-        def driver_library_names(_drivers, _compilation_mode):
+        def driver_library_names(_drivers):
             return ["httpUpload.so"]
 
     class FakeCrossCompiler:
@@ -252,7 +194,7 @@ async def test_build_release_target_uses_runtime_filtered_driver_catalog(
 
     monkeypatch.setattr("backend.app.tasks._frame_deployer.FrameDeployer", FakeFrameDeployer)
     monkeypatch.setattr("backend.app.tasks.utils.find_nim_v2", lambda: "/tmp/nim")
-    monkeypatch.setattr("backend.app.tasks.binary_builder.resolve_prebuilt_entry", fake_resolve_prebuilt_entry)
+    monkeypatch.setattr("backend.app.tasks.prebuilt_deps.resolve_prebuilt_entry", fake_resolve_prebuilt_entry)
     monkeypatch.setattr("backend.app.utils.cross_compile.CrossCompiler", FakeCrossCompiler)
     monkeypatch.setattr(cross_module, "generate_remote_build_dir", fake_generate_remote_build_dir)
     monkeypatch.setattr(
@@ -318,6 +260,30 @@ async def test_build_release_target_uses_runtime_filtered_driver_catalog(
     assert FakeFrameDeployer.archive_calls == 1
     assert FakeCrossCompiler.build_calls == 2
 
+    # Narrowed to one frame's needs (the SSH deploy E2E): no FrameOS Remote,
+    # and never the whole release from the artifact cache, nor into it.
+    narrow_dir = tmp_path / "narrow"
+    narrowed = await cross_module.build_release_target(
+        "debian-trixie-amd64",
+        frameos_root,
+        narrow_dir,
+        drivers=["httpUpload"],
+        with_remote=False,
+    )
+    assert narrowed.read_bytes() == b"release-frameos"
+    assert not (narrow_dir / "debian-trixie-amd64" / "frameos_remote").exists()
+    narrow_metadata = json.loads((narrow_dir / "debian-trixie-amd64" / "metadata.json").read_text(encoding="utf-8"))
+    assert narrow_metadata["remote_binary"] is None
+    assert FakeCrossCompiler.build_calls == 2  # the runtime's compiled outputs are reused
+    with pytest.raises(RuntimeError, match="Not release drivers: nope"):
+        await cross_module.build_release_target(
+            "debian-trixie-amd64", frameos_root, narrow_dir, drivers=["nope"], with_remote=False
+        )
+    # The whole release still comes back whole.
+    shutil.rmtree(artifacts_dir / "debian-trixie-amd64")
+    await cross_module.build_release_target("debian-trixie-amd64", frameos_root, artifacts_dir)
+    assert (artifacts_dir / "debian-trixie-amd64" / "frameos_remote").read_bytes() == b"release-remote"
+
 
 def test_compute_release_input_hash_tracks_source_and_target(tmp_path: Path):
     cross_module = load_cross_module()
@@ -355,16 +321,13 @@ def test_compute_release_input_hash_tracks_source_and_target(tmp_path: Path):
     assert second_hash != arm_hash
 
 
-def test_parse_args_accepts_a_compilation_mode():
+def test_cross_builds_releases_only():
+    # Compiled scenes and per-frame builds were removed in 2026.12.0: the
+    # release is the one build left.
     cross_module = load_cross_module()
-    args = cross_module.parse_args(
-        [
-            "build",
-            "--target",
-            "debian-trixie-amd64",
-            "--compilation-mode",
-            "static",
-        ]
-    )
-    assert args.command == "build"
-    assert args.compilation_mode == "static"
+    args = cross_module.parse_args(["release", "--target", "debian-trixie-amd64"])
+    assert args.command == "release"
+    assert args.targets == ["debian-trixie-amd64"]
+    with pytest.raises(SystemExit):
+        cross_module.parse_args(["build", "--target", "debian-trixie-amd64"])
+    assert not hasattr(cross_module, "build_target")

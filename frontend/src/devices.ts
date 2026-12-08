@@ -1,3 +1,4 @@
+import { usbDiskDevices } from './utils/usbDiskDevices'
 import { Option, OptionGroup } from './components/Select'
 import { Palette } from './types'
 
@@ -12,6 +13,7 @@ export const devices: OptionGroup<Option>[] = [
       { value: 'framebuffer', label: 'HDMI / Framebuffer' },
       { value: 'http.upload', label: 'HTTP upload' },
       { value: 'android.frame', label: 'Android frame (app)' },
+      { value: 'usb.disk', label: 'USB disk for a display that shows a USB stick (ESP32-S3)' },
     ],
   },
   {
@@ -59,11 +61,19 @@ export const devices: OptionGroup<Option>[] = [
     options: [
       {
         value: 'samsung.em32dx',
-        label: 'Samsung EMDX 32" 2560x1440 Spectra 6 Color (EM32DX, over the network)',
+        label: 'Samsung EMDX 32" 1440x2560 Spectra 6 Color (EM32DX, over LAN)',
+      },
+      {
+        value: 'samsung.em32dx_usb_thin',
+        label: 'Samsung EMDX 32" 1440x2560 Spectra 6 Color (EM32DX, via an ESP32-S3 thin client on its USB)',
+      },
+      {
+        value: 'samsung.em32dx_usb',
+        label: 'Samsung EMDX 32" 1440x2560 Spectra 6 Color (EM32DX, native on an ESP32-S3 on its USB)',
       },
       {
         value: 'samsung.em13dx',
-        label: 'Samsung EMDX 13" 1600x1200 Spectra 6 Color (EM13DX, over the network)',
+        label: 'Samsung EMDX 13" 1600x1200 Spectra 6 Color (EM13DX, over LAN)',
       },
     ],
   },
@@ -115,6 +125,10 @@ export const devices: OptionGroup<Option>[] = [
       { value: 'waveshare.EPD_3in52', label: 'Waveshare 3.52" 360x240 Black/White' },
       { value: 'waveshare.EPD_3in52b', label: 'Waveshare 3.52" (B) 360x240 Black/White/Red' },
       { value: 'waveshare.EPD_3in97', label: 'Good Display 3.97" 800x480 Black/White' },
+      {
+        value: 'waveshare.EPD_3in97_SSD2677',
+        label: 'Good Display 3.97" 800x480 Black/White (ESP32, SSD2677)',
+      },
       { value: 'waveshare.EPD_3in7', label: 'Waveshare 3.7" 480x280 4 Grayscale' },
       { value: 'waveshare.EPD_4in0e', label: 'Waveshare 4.0" (E) 600x400 Spectra 6 Color' },
       { value: 'waveshare.EPD_4in01f', label: 'Waveshare 4.01" (F) 640x400 7 Color' },
@@ -221,6 +235,10 @@ export const devices: OptionGroup<Option>[] = [
         value: 'lcd.st7789_320x240',
         label: 'ST7789 2.8" IPS LCD 320x240 (ESP32 SPI, Elecrow CrowPanel Advance 2.8")',
       },
+      {
+        value: 'rlcd.st7305_400x300',
+        label: 'ST7305 4.2" reflective LCD 400x300 Black/White (ESP32 SPI, Waveshare ESP32-S3-RLCD-4.2)',
+      },
     ],
   },
 ]
@@ -229,7 +247,7 @@ export const devices: OptionGroup<Option>[] = [
  * The drivers a FrameOS Cloud frame can be switched to from its Settings
  * panel: every Linux driver but HTTP upload and the Samsung EMDX, whose
  * upload URL and display address and PIN are not settings the cloud may
- * push. A frame reporting a driver that is not in the
+ * push, and the USB disk, an ESP32-S3's panel chosen when it is flashed. A frame reporting a driver that is not in the
  * list (an older alias) keeps it as an option, so the field never renders
  * blank or silently proposes a different driver.
  */
@@ -238,7 +256,10 @@ export function cloudDisplayDriverOptions(current?: string | null): OptionGroup<
     .map((group) => ({
       ...group,
       options: group.options.filter(
-        (option) => option.value !== 'http.upload' && !samsungEmdxDevices.has(String(option.value))
+        (option) =>
+          option.value !== 'http.upload' &&
+          !samsungEmdxDevices.has(String(option.value)) &&
+          !usbDiskDevices.has(String(option.value))
       ),
     }))
     .filter((group) => group.options.length > 0)
@@ -250,6 +271,14 @@ export function cloudDisplayDriverOptions(current?: string | null): OptionGroup<
 
 /** Samsung's EMDX color e-paper, on the network (drivers/samsungEmdx). */
 export const samsungEmdxDevices = new Set(['samsung.em32dx', 'samsung.em13dx'])
+
+export {
+  usbDiskDevices,
+  usbDiskThinDevices,
+  usbDiskDeviceFolders,
+  usbDiskDeviceInks,
+  usbDiskInksOptions,
+} from './utils/usbDiskDevices'
 
 export const partialRefreshDevices = new Set(['waveshare.EPD_7in5_V2', 'waveshare.EPD_13in3b'])
 
@@ -412,6 +441,20 @@ export const virtualColorModes: Option[] = [
   { value: 'sevencolor', label: '7-color ACeP' },
   { value: 'spectra6', label: 'Spectra 6' },
 ]
+
+/** What a virtual frame shows on besides its links: a Samsung EMDX the backend
+ * hands each picture to over the network (backend app/api/virtual_display.py),
+ * at the display's own size. */
+export const virtualDisplayOptions: Option[] = [
+  { value: 'virtual', label: 'None: the links above' },
+  { value: 'samsung.em32dx', label: 'Samsung EMDX 32" (EM32DX) on the network' },
+  { value: 'samsung.em13dx', label: 'Samsung EMDX 13" (EM13DX) on the network' },
+]
+
+export const virtualDisplaySizes: Record<string, { width: number; height: number }> = {
+  'samsung.em32dx': { width: 1440, height: 2560 },
+  'samsung.em13dx': { width: 1600, height: 1200 },
+}
 
 export const rpiOSPlatforms: Option[] = [
   { value: '', label: 'Autodetect' },

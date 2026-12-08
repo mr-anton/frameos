@@ -1935,6 +1935,17 @@ when defined(testing):
     ## where a long text's single path peaked. For tests, which cannot ask
     ## the allocator for a high-water mark of what was live.
 
+template storeEdge(image: Image, index: int, color: ColorRGBX) =
+  ## An antialiased edge pixel of a solid fill, stored as `fillCoverage`
+  ## stores one: undithered on a dithered 565 canvas, whose dither is for
+  ## what a picture or a gradient paints. A shape's first fill and its fill
+  ## from kept coverage (`blitMask`) are then the same pixels; the edges of
+  ## rows that took this shortcut were dithered and the others not.
+  if image.format == pfRgb565:
+    image.data16[index] = rgbxToRgb565(color)
+  else:
+    image.setPixel(index, color)
+
 proc fillShapes(
   image: Image,
   shapes: seq[Polygon],
@@ -2173,7 +2184,7 @@ proc fillShapes(
                       applyOpacity(vecRgbx, area)
                     else:
                       rgbx * area
-                image.setPixel(dataIndex, blender(backdrop, source))
+                image.storeEdge(dataIndex, blender(backdrop, source))
 
             block: # Right-side partial coverage
               let
@@ -2211,7 +2222,7 @@ proc fillShapes(
                       applyOpacity(vecRgbx, area)
                     else:
                       rgbx * area
-                image.setPixel(dataIndex, blender(backdrop, source))
+                image.storeEdge(dataIndex, blender(backdrop, source))
 
             let
               fillBegin = leftCoverEnd.clamp(0, image.width)
@@ -3474,6 +3485,28 @@ proc fillFromCoverageCache(
   image.blitMask(mask, ix, iy, color.asRgbx(), blendMode)
   true
 
+proc fromCoverageCache*(path: Path, transform: Mat3, width, height: int): bool {.raises: [].} =
+  ## Whether a fill of the path into a `width` x `height` image is one the
+  ## coverage cache takes (fillFromCoverageCache): blended from a kept mask,
+  ## the same pixels wherever a whole pixel moves it. What only the cache's
+  ## history decides (the path's first sight, a mask let go) is not asked.
+  if coverageCacheBudget <= 0 or not path.shared or not transform.isAxisAligned():
+    return false
+  try:
+    let
+      lb = path.localBounds()
+      sx = transform[0, 0]
+      sy = transform[1, 1]
+      bx = lb.x * sx + transform[2, 0]
+      by = lb.y * sy + transform[2, 1]
+      bw = lb.w * sx
+      bh = lb.h * sy
+      visible = max(0'f32, min(bx + bw, width.float32) - max(bx, 0)) *
+        max(0'f32, min(by + bh, height.float32) - max(by, 0))
+    bw * bh <= 4 * visible + 256 and (bw + 3) * (bh + 3) <= CoverageMaskMaxBytes
+  except PixieError:
+    false
+
 # -------- The glyph cache
 #
 # A glyph is drawn from its coverage at its size and quarter-pixel offset,
@@ -3787,13 +3820,11 @@ proc blitGlyph(image: Image, i: int32, ix, iy: int, rgbx: ColorRGBX, blendMode: 
       glyphRow[o] = (m.data[base + px shr 1] and 15) * 17
     image.fillCoverage(rgbx, xs, y, glyphRow.toOpenArray(0, xe - xs - 1), blendMode)
 
-proc fillGlyph*(
-  image: Image, path: Path, color: Color, transform: Mat3, blendMode: BlendMode
-): bool {.raises: [PixieError].} =
-  ## Draws a glyph path from the glyph cache, keeping its mask first when it
-  ## is new. False when the cache does not apply (off, not a glyph, a
-  ## transform that is not a translation and a uniform scale, a blend it does
-  ## not do, a glyph too large): the caller fills its outline.
+proc fromGlyphCache*(path: Path, transform: Mat3, blendMode = NormalBlend): bool {.raises: [].} =
+  ## Whether a fill of the glyph path is drawn from the glyph cache (fillGlyph):
+  ## the same pixels wherever a whole pixel moves it. False when the cache
+  ## does not apply (off, not a glyph, a transform that is not a translation
+  ## and a uniform scale, a blend it does not do, a glyph too large).
   if glyphCacheBudget <= 0 or path.glyphFace.isNil or glyphOutliner.isNil:
     return false
   if blendMode notin {NormalBlend, OverwriteBlend} or not transform.isAxisAligned():
@@ -3801,16 +3832,32 @@ proc fillGlyph*(
   let s = transform[0, 0]
   if abs(transform[1, 1] - s) > 0.0001'f32 * s:
     return false
-  let
-    b = path.bounds
-    size = path.glyphSize * s
-  if (b.w * s + 3) * (b.h * s + 3) > GlyphMaskMaxPixels.float32:
+  let b = path.bounds
+  (b.w * s + 3) * (b.h * s + 3) <= GlyphMaskMaxPixels.float32
+
+proc glyphPlace*(t: float32): int {.inline, raises: [].} =
+  ## Where the glyph cache puts a glyph translated by `t`, in quarter pixels.
+  round(t * GlyphSteps).int
+
+proc isMoving*(path: Path): bool {.inline, raises: [].} =
+  ## Whether fills of the path are snapped to quarter pixels (snapMoving):
+  ## where they land depends on what the path went through before.
+  path.moving
+
+proc fillGlyph*(
+  image: Image, path: Path, color: Color, transform: Mat3, blendMode: BlendMode
+): bool {.raises: [PixieError].} =
+  ## Draws a glyph path from the glyph cache, keeping its mask first when it
+  ## is new. False when the cache does not apply (fromGlyphCache): the caller
+  ## fills its outline.
+  if not path.fromGlyphCache(transform, blendMode):
     return false
+  let size = path.glyphSize * transform[0, 0]
   template floorSteps(q: int): int =
     (if q >= 0: q div GlyphSteps else: -((GlyphSteps - 1 - q) div GlyphSteps))
   let
-    qx = round(transform[2, 0] * GlyphSteps).int
-    qy = round(transform[2, 1] * GlyphSteps).int
+    qx = glyphPlace(transform[2, 0])
+    qy = glyphPlace(transform[2, 1])
     ix = floorSteps(qx)
     iy = floorSteps(qy)
     fx = qx - ix * GlyphSteps

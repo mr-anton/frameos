@@ -43,6 +43,10 @@
  * well inside them. */
 #define FOS_BUZZER_TONE_HZ_MIN 100
 #define FOS_BUZZER_TONE_HZ_MAX 10000
+/* The USB disk panel's settings (usb_folder, usb_file, usb_replug, usb_inks)
+ * handed to it again: the next picture follows them. */
+void fos_usb_disk_config_changed(void);
+
 /* `render_scale`'s ceiling, the contract's rule (0..4), in the thousandths
  * the config keeps it in. */
 #define FOS_RENDER_SCALE_MILLI_MAX 4000
@@ -316,6 +320,20 @@ typedef struct {
     char imu_axes[16];             /* the accelerometer's axes on the panel,
                                     * "x=-y,y=x,z=z" (fos_motion_parse_axes);
                                     * "" = the board's (fos_imu.c). */
+    /* The USB disk panel (USB_DISK, usb_disk_panel.h): where its picture goes
+     * on the stick and how it is put in. Live; the size takes a restart. */
+    char usb_folder[64];           /* "" = the root (a Samsung EMDX reads
+                                    * SAMSUNG_E-Paper) */
+    char usb_file[64];             /* the file's name without its extension,
+                                    * "{n}" the picture's number */
+    uint16_t usb_replug_ms;        /* unplugged this long between pictures;
+                                    * 0 = a medium change instead */
+    uint16_t usb_width, usb_height; /* the picture's size, the display's
+                                    * own shape (a frame hung the other way
+                                    * turns its canvas into it); 0 =
+                                    * 1920x1080 */
+    uint8_t usb_inks;              /* FOS_USB_INKS_*: the display's inks,
+                                    * which a render is dithered to. Live. */
     bool touch_beep;               /* e-paper: a click when something takes a
                                     * press on the glass, and when it lifts.
                                     * Default on. */
@@ -385,9 +403,6 @@ bool fos_config_normalize_render_scale(double value, uint16_t *out_milli);
  * report and the frame page. The console also takes its number. Strict:
  * anything else is refused with `out` untouched. */
 bool fos_config_parse_click_sounds(const char *text, uint8_t *out);
-/* A plane's value, as the frame takes it: a name it does not know (a mode
- * from a newer plane) is normal. */
-uint8_t fos_config_click_sounds_or_normal(const char *text);
 const char *fos_config_click_sounds_name(uint8_t mode);
 /* Whether a press is heard (and seen on the LED) in `mode`. The one gate:
  * the click family and the loading chirp in fos_buzzer.c. */
@@ -417,11 +432,9 @@ void fos_config_format_codec_pins(const fos_codec_pins_t *codec_pins, char *out,
  * each with both pins; "" = none. Replaces the list. */
 esp_err_t fos_config_parse_i2c_buses(const char *spec, fos_i2c_bus_t *buses, uint8_t *count);
 void fos_config_format_i2c_buses(const fos_i2c_bus_t *buses, uint8_t count, char *out, size_t out_len);
-/* `gpio` | `gpio_inverted` | `ws2812` (the contract's `led_type` enum). */
-bool fos_config_parse_led_type(const char *name, uint8_t *type);
+/* The names of `led_type` and `cpu_mode` (the contract's enums; parsed by
+ * the settings table, fos_settings_table.h). */
 const char *fos_config_led_type_name(uint8_t type);
-/* `auto` | `battery` | `performance` (the contract's `cpu_mode` enum). */
-bool fos_config_parse_cpu_mode(const char *name, uint8_t *mode);
 const char *fos_config_cpu_mode_name(uint8_t mode);
 /* The clock `mode` runs the chip at, in MHz: auto picks 240 for a board
  * whose screen is watched (an RGB LCD, a touch panel) and 160 otherwise. */

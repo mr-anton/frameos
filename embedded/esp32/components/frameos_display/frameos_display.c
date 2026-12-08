@@ -16,6 +16,7 @@
 #include "freertos/task.h"
 
 #include "DEV_Config.h"
+#include "epd_3in97_ssd2677.h"
 #include "fos_partial_refresh.h"
 #include "fos_refresh_queue.h"
 #include "frameos_panel_table.h"
@@ -23,6 +24,7 @@
 #include "lcd_qspi_amoled.h"
 #include "lcd_st7701s_rgb.h"
 #include "photo_painter_pmic.h"
+#include "usb_disk_panel.h"
 #include "xteink_x4pro.h"
 
 static const char *TAG = "fos_display";
@@ -34,6 +36,8 @@ void EPD_13IN3E_SetVariant(int variant) __attribute__((weak));
 
 static const fos_panel_entry_t *s_panel = NULL;
 static bool s_module_ready = false;
+/* A panel whose size is the frame's (USB_DISK): its picture's, 0 the table's. */
+static int s_picture_width = 0, s_picture_height = 0;
 static void *(*s_lend_i2c_bus)(int sda, int scl) = NULL;
 static bool s_photo_painter = false;
 static int8_t s_panel_pins[7] = {-1, -1, -1, -1, -1, -1, -1};
@@ -78,8 +82,11 @@ static int64_t s_last_partial_us = 0;
  * (fos_client.c), and not 2.5 s after the last picture, the gap between two
  * taps of somebody reading (2026-11-24). */
 #define FOS_PANEL_SETTLE_US (4500 * 1000LL)
-/* A partial update sends two whole frames: the SSD1677's rated write clock. */
+/* A partial update sends two whole frames: the SSD1677's rated write clock.
+ * The Sticky's SSD2677 takes its 96 KB stream at ESPHome's 10 MHz (Seeed's
+ * own code runs the bus at 2): nobody runs it faster. */
 #define FOS_PARTIAL_SPI_HZ (20 * 1000 * 1000)
+#define FOS_SSD2677_SPI_HZ (10 * 1000 * 1000)
 
 /* The render's box for the next update (fos_display_hint_damage), and whether
  * the controller holds exactly what the canvas held after the last render's
@@ -153,6 +160,14 @@ static size_t panel_buffer_size(int width, int height, fos_pixel_format_t format
     }
 }
 
+static const fos_panel_entry_t *panel_named(const char *name)
+{
+    for (size_t i = 0; i < fos_panel_table_count; i++) {
+        if (strcmp(fos_panel_table[i].name, name) == 0) return &fos_panel_table[i];
+    }
+    return NULL;
+}
+
 esp_err_t fos_display_init(const fos_display_config_t *config)
 {
     s_panel = NULL;
@@ -164,26 +179,25 @@ esp_err_t fos_display_init(const fos_display_config_t *config)
         return ESP_OK;
     }
 
-    const fos_panel_entry_t *entry = NULL;
-    for (size_t i = 0; i < fos_panel_table_count; i++) {
-        if (strcmp(fos_panel_table[i].name, config->panel) == 0) {
-            entry = &fos_panel_table[i];
-            break;
-        }
-    }
+    const fos_panel_entry_t *entry = panel_named(config->panel);
     if (!entry) {
         ESP_LOGE(TAG, "panel %s is not supported by this firmware", config->panel);
         return ESP_ERR_NOT_FOUND;
     }
-    /* The XTEINK X4 Pro's glass is one of three controllers by batch: asked
-     * which, on its pins, before the SPI bus takes them (xteink_x4pro.h). */
+    /* The XTEINK X4 Pro's glass is one of three controllers by batch, the
+     * reTerminal Sticky's one of two: asked which, on its pins, before the
+     * SPI bus takes them (xteink_x4pro.h, epd_3in97_ssd2677.h). */
+    const char *asked = NULL;
     if (strcmp(entry->name, FOS_X4PRO_AUTO_PANEL) == 0) {
-        const char *name = fos_x4pro_panel_name(
+        asked = fos_x4pro_panel_name(
             fos_x4pro_detect(config->sck, config->mosi, config->cs, config->dc, config->rst, config->busy));
-        for (size_t i = 0; i < fos_panel_table_count; i++) {
-            if (strcmp(fos_panel_table[i].name, name) == 0) entry = &fos_panel_table[i];
-        }
+    } else if (strcmp(entry->name, "EPD_3in97") == 0 &&
+               fos_ssd2677_detect(config->sck, config->mosi, config->cs, config->dc, config->rst, config->busy,
+                                  config->pwr)) {
+        asked = FOS_SSD2677_PANEL;
     }
+    const fos_panel_entry_t *answered = asked ? panel_named(asked) : NULL;
+    if (answered) entry = answered;
     if (entry->requires_cs2 && config->cs2 < 0) {
         ESP_LOGE(TAG, "panel %s requires pins.cs2 for the second chip-select", entry->name);
         return ESP_ERR_INVALID_ARG;
@@ -234,9 +248,30 @@ esp_err_t fos_display_init(const fos_display_config_t *config)
         DEV_SetReadPin(config->dc);
         DEV_SetSpiClock(FOS_IT8951_SPI_HZ);
     } else {
-        DEV_SetSpiClock(s_partial ? FOS_PARTIAL_SPI_HZ : 0);
+        DEV_SetSpiClock(strcmp(entry->name, FOS_SSD2677_PANEL) == 0 ? FOS_SSD2677_SPI_HZ
+                        : s_partial                                  ? FOS_PARTIAL_SPI_HZ
+                                                                     : 0);
     }
     s_panel = entry;
+    s_picture_width = s_picture_height = 0;
+    if (entry->bus == FOS_PANEL_BUS_USB) {
+        /* Its buffer is the canvas, the scene's shape (main.c hands the size
+         * over turned, fos_rotation is 0), which the stick serves turned
+         * into the display's. The stick starts now, with no medium until the
+         * first picture. */
+        if (config->picture_width > 0 && config->picture_height > 0) {
+            s_picture_width = config->picture_width;
+            s_picture_height = config->picture_height;
+        }
+        fos_usb_disk_set_picture(fos_display_width(), fos_display_height());
+        s_module_ready = true;
+        if (fos_panel_init(entry) != 0) {
+            ESP_LOGE(TAG, "panel %s failed to start", entry->name);
+            s_panel = NULL;
+            s_module_ready = false;
+            return ESP_FAIL;
+        }
+    }
     /* An RGB LCD comes up now, not at the first blit: its scan-out starts
      * (a lit white screen instead of a dark one until Wi-Fi), and its IO
      * expander's I2C bus exists before the touch controller next to it
@@ -272,6 +307,7 @@ esp_err_t fos_display_init(const fos_display_config_t *config)
 void fos_display_set_temperature_hook(bool (*read_celsius)(int *celsius))
 {
     fos_it8951_set_temperature_source(read_celsius);
+    fos_ssd2677_set_temperature_source(read_celsius);
 }
 
 void fos_display_set_i2c_lender(void *(*lend_bus)(int sda, int scl))
@@ -281,8 +317,8 @@ void fos_display_set_i2c_lender(void *(*lend_bus)(int sda, int scl))
 
 bool fos_display_present(void) { return s_panel != NULL; }
 const char *fos_display_selected_panel(void) { return s_panel ? s_panel->name : "none"; }
-int fos_display_width(void) { return s_panel ? s_panel->width : 0; }
-int fos_display_height(void) { return s_panel ? s_panel->height : 0; }
+int fos_display_width(void) { return s_panel ? (s_picture_width ? s_picture_width : s_panel->width) : 0; }
+int fos_display_height(void) { return s_panel ? (s_picture_height ? s_picture_height : s_panel->height) : 0; }
 fos_pixel_format_t fos_display_format(void)
 {
     return s_panel ? (fos_pixel_format_t)s_panel->format : FOS_PIXEL_1BPP;
@@ -303,6 +339,11 @@ bool fos_display_is_lcd(void)
     return s_panel && (s_panel->bus == FOS_PANEL_BUS_RGB || s_panel->bus == FOS_PANEL_BUS_QSPI);
 }
 
+bool fos_display_fast(void)
+{
+    return fos_display_is_lcd() || (s_panel && strncmp(s_panel->name, "RLCD_", 5) == 0);
+}
+
 /* The QSPI AMOLED's driver (lcd_qspi_amoled.c) rather than the RGB LCD's:
  * the same calls, a controller that keeps its own picture. */
 static bool is_qspi(void)
@@ -313,6 +354,16 @@ static bool is_qspi(void)
 bool fos_display_round(void)
 {
     return is_qspi() && fos_lcd_qspi_round();
+}
+
+bool fos_display_paper(void)
+{
+    return s_panel && s_panel->bus == FOS_PANEL_BUS_USB;
+}
+
+bool fos_display_usb_disk(void)
+{
+    return s_panel && s_panel->bus == FOS_PANEL_BUS_USB;
 }
 
 const char *fos_display_name(void)
@@ -469,6 +520,8 @@ size_t fos_display_render_psram_bytes(void)
     size_t lcd_fbs = s_panel->bus == FOS_PANEL_BUS_RGB    ? 3u * fos_display_buffer_size()
                      : s_panel->bus == FOS_PANEL_BUS_QSPI ? 2u * fos_display_buffer_size()
                                                           : 0u;
+    /* A USB disk's canvas is its panel buffer (main.c canvas_is_panel_picture). */
+    if (s_panel->bus == FOS_PANEL_BUS_USB) return fos_display_buffer_size() + FOS_RENDER_PSRAM_RESERVE;
     return fos_display_canvas_bytes() + fos_display_buffer_size() + lcd_fbs + FOS_RENDER_PSRAM_RESERVE;
 }
 
@@ -480,7 +533,7 @@ static esp_err_t ensure_module(void)
      * them away. An RGB LCD brings up its own peripheral and has no SPI pins
      * at all. */
     if (s_panel && (s_panel->bus == FOS_PANEL_BUS_I2C || s_panel->bus == FOS_PANEL_BUS_RGB ||
-                    s_panel->bus == FOS_PANEL_BUS_QSPI)) {
+                    s_panel->bus == FOS_PANEL_BUS_QSPI || s_panel->bus == FOS_PANEL_BUS_USB)) {
         s_module_ready = true;
         return ESP_OK;
     }
@@ -494,7 +547,7 @@ static esp_err_t ensure_module(void)
 esp_err_t fos_display_spi_bus_share(int miso_pin, int *host)
 {
     if (s_panel && (s_panel->bus == FOS_PANEL_BUS_I2C || s_panel->bus == FOS_PANEL_BUS_RGB ||
-                    s_panel->bus == FOS_PANEL_BUS_QSPI)) {
+                    s_panel->bus == FOS_PANEL_BUS_QSPI || s_panel->bus == FOS_PANEL_BUS_USB)) {
         return ESP_ERR_INVALID_STATE;
     }
     int shared = DEV_SPI_Bus_Share(miso_pin);
@@ -677,7 +730,10 @@ fail:
 /* The picture handed to the refresh task, or false: refresh in place. */
 static bool refresh_hand_over(const uint8_t *buf, size_t len)
 {
-    if (s_panel->bus != FOS_PANEL_BUS_SPI || (s_partial != NULL && s_partial->changed != NULL)) {
+    /* A USB disk's host reads a picture for seconds (8 s for a 1440x2560
+     * EM32DX's BMP): on the task too, its buffer lent (main.c). */
+    if ((s_panel->bus != FOS_PANEL_BUS_SPI && s_panel->bus != FOS_PANEL_BUS_USB) ||
+        (s_partial != NULL && s_partial->changed != NULL)) {
         return false;
     }
     if (!refresh_task_ready()) return false;

@@ -86,6 +86,47 @@ cheap is that the pictures are reconciled, not the code:
   page's thousand moved glyphs one by one was up to 390 ms of a scrolled
   frame on the SenseCAP against 20 ms of raster (the Browser sample,
   2026-11-24).
+- **A box that scrolled moves.** Before any other comparison, pixie's
+  `scrollDamage` looks for a box whose content moved by whole panel pixels
+  since the picture the buffer holds, and whether moving those pixels gives
+  exactly what drawing them there would. Then `svg_frames.nim` moves the
+  box's rows (a `moveMem` a row) and draws only the strip that scrolled in
+  and whatever else changed: a row lit under the finger, the bar, anything
+  drawn over the box. What it asks: behind the content one flat color, the
+  same in both pictures (the topmost thing under it that covers the box:
+  an opaque square-cornered fill); every element that moved drawn from
+  what pixie keeps, the same pixels wherever a whole pixel takes it (a
+  glyph from the glyph cache, a shape from kept coverage, a square box on
+  whole pixels), with the same paint, shape and clip; and the move worth
+  it (a moved pixel counted a quarter of a drawn one). An element that
+  does not qualify is drawn again where it is and where its pixels went:
+  a picture or a gradient (a dithered canvas stores them by their place),
+  a stroke, a shape too large for a mask or mostly off the panel, one that
+  changed. When it does not move, the look still gave the damage (the box
+  and whatever changed outside it), and damageRects is not asked. A step
+  of half the box or more, in a box of half the panel or more, is a leap:
+  nothing is compared and the frame is drawn whole, since the look (every
+  element of the box matched, ~11 ms of the scene switcher on an
+  ESP-Mosaico) costs about what moving the half that stays saves. A box
+  with rounded corners or a gradient or picture behind its content, a step
+  of half a pixel, and on a sixteen-grey canvas any step that is not four
+  whole rows up or down (its dither is a 4x4 matrix by the pixel's place)
+  are drawn as before. `test_svg_frames.nim` "a list that scrolls" checks
+  every frame byte for byte against a whole render on RGBX, dithered
+  RGB565, 8-bit and four-bit grey. One thing is not asked, as the damage
+  repaint does not ask it: a shape's very first fill, before its coverage
+  is kept, can be a level off the kept blend in an edge pixel at a
+  whole-pixel offset (a mask's rounding), and a move carries that pixel
+  along where the repaint leaves it. On a dithered RGB565 canvas a solid
+  fill's edge pixels are stored undithered on every path, as a kept mask's
+  blit stores them (they were dithered by their place on the rows a fill
+  takes through its trapezoid shortcut, so every straight edge differed). On the
+  ESP-Mosaico a slow drag through the scene switcher went from 103 to
+  83 ms a picture (raster 62 to 19 ms, the look 26 and the move 4), and
+  to 69 ms once the look matched in order without looking along the whole
+  list for every row out of sight (the look 11 ms); a flick's steps are
+  mostly too large to gain (`docs/perf-todo.md` "A box that scrolled
+  moves").
 - **A box draws only what can touch it.** Each box is repainted alone, and
   pixie skips every element whose bounds miss it: a card's box costs that
   card's paths, not the other cards' flattening and strokes.
@@ -1275,21 +1316,46 @@ A box with `overflow-y-auto` (or `-scroll`, `overflow-x-auto`,
   bringing it forward. On e-paper the box shows where it got to when the finger
   lifts.
 - **A box let go** on a fast panel (an LCD, a Pi's screen) goes on a little
-  and eases to a stop (`ui/glide.nim`, `letGo` and `coasted` in
+  and slows to a stop (`ui/glide.nim`, `letGo` and `coasted` in
   `ui/events.nim`). Lifted while it moved, how fast it went under the finger
   over its last moves (timed by the glass's own stamps, `atMs`, where the
   driver gives them; moves closer than 8 ms together are timed together)
   carries it as far as it would have gone in 300 ms, never more than the box
-  shows, in 350 ms, eased out, a picture each tick, each made once a layout
-  drew the last. A finger that stopped before it lifted throws nothing; a
-  finger on the screen again, the wheel or a frame's buttons turning a page
-  stop it where it shows. It runs on the UI's timer (`uiTimer`, the
-  dispatcher's tick, which every host has), so no host does anything for it,
-  and every UI that scrolls gets it: an app's boxes, the scene switcher's
-  list, the settings. A control plane that draws each picture in a fresh
-  process keeps the box where it comes to rest (`lastingUiInput`). E-paper
-  does not glide: nothing moves under the finger there, and a box going on
-  by itself after the lift would be the only motion it ever showed.
+  shows. It leaves the finger at the finger's speed and slows evenly to
+  rest, so the way takes twice as long as it would at that speed (600 ms
+  uncapped; a box that stops it sooner slows it harder). It is timed from
+  the lift, and the lift's own picture is its first step; each next one is
+  made as soon as a layout drew the last (`uiGlideDue`: an ESP32's wait and
+  a Pi's loop tick at once then, not at the end of their slice), so the
+  glide goes on at the pace of the renders, as the drag before it did. Each
+  picture is a whole pixel on from the last, and it stops on one unless an
+  end of the box stops it (`glideAt`, `stopAt`): what the box holds keeps
+  the fraction of a pixel it had under the finger, so pixie draws each shape
+  and letter from what it kept (its caches key on the fraction). At a new
+  fraction each picture the scene switcher's tiles and names were drawn
+  afresh every time, 300-400 ms a picture on the ESP-Mosaico where a drag's
+  took 100, and the list then rested at a fraction no later picture hit. A
+  glide that set off faster than the finger (it was 350 ms for the same
+  way), a lift picture that showed the box where the finger left it and a
+  50 ms slice between pictures made a jerk at the lift, a stop of a picture
+  or two and then most of the way in one jump on that board (2026-12-03).
+  A finger that stopped before
+  it lifted throws nothing; a finger on the screen again, the wheel or a
+  frame's buttons turning a page stop it where it shows. It runs on the
+  UI's timer (`uiTimer`, the dispatcher's tick, which every host has), and
+  every UI that scrolls gets it: an app's boxes, the scene switcher's list,
+  the settings. A control plane that draws each picture in a fresh process
+  keeps the box where it comes to rest (`lastingUiInput`). E-paper does not
+  glide: nothing moves under the finger there, and a box going on by itself
+  after the lift would be the only motion it ever showed.
+- **A step moves what the panel shows**: on an LCD each picture of a drag,
+  a glide or the wheel moves the pixels already in the box by the step and
+  draws only the strip that scrolled in ("Repainting what changed": "A box
+  that scrolled moves"). A box gets it when what is behind its content is
+  one flat color under square corners (`bg-zinc-900` on it or around it,
+  not `rounded-xl` on the box itself or a gradient behind it) and its rows
+  hold text, solid boxes and small shapes; a picture or a gradient in a row
+  is drawn again each step, the rest still moves.
 - **It needs a height**: a box that scrolls is as tall as its own classes
   or its container make it (`h-*`, `max-h-*`, `flex-1` in a column with a
   height), and lays its children out at their own heights however tall,

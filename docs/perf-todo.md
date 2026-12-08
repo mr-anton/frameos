@@ -376,6 +376,175 @@ against 29.5 (295, 29 ms; the line rounds to whole ms), twice each, before
 that gate. The 27 ms of 2026.11.14 against 30 seen earlier the same day was
 main's own change since the release: main itself measured 28.
 
+## Scrolling on the hardware bench (2026-12-04)
+
+The `benchmark` suite (`tools/frame-bench/SCORES.md`) scrolls a long page
+and the scene switcher by a finger on every fast panel: three flicks and a
+slow 2.4 s drag each, through the board's touch task where it has one,
+timed by the `render:burst` lines (`bench.scroll.*`, `bench.switcher.*`,
+`bench.py report --baseline` for a regression). Its page is a virtualized
+list of the Browser's kind of rows (`benchmarks/scroll/app.tsx`). Writing
+it, on the ESP-Mosaico (render scale 2, the median picture of a drag):
+
+| the page | ms a picture | damage (the look) | raster |
+|---|---|---|---|
+| 80 entries built whole, each a title and a wrapped paragraph | 1,400 | 610 | 470-670 |
+| the same, one line each | 760-870 | 320 | 270-380 |
+| a virtualized list, one line a row (the bench's) | 80-100 | 16 | 35-50 |
+| the same with a 1 px border under each row | 110-120 | 35 | 48-51 |
+| the same with the border, six words in gray, truncated | 180-280 | 55-90 | 85-125 |
+
+A box's look and its parse are of everything it holds, shown or not, so a
+long list built whole is as slow as the letters it holds (docs/jsx-ui.md,
+"onScroll": a virtualized list). Those were from the top of the page with
+the probe on. Under the suite (`debug 0`, the drag after three flicks, so
+mid-page with a screenful more of rows built, and a `get()` each time the
+rows built run out): the page's drag is 164 ms a picture at 5.7 fps and
+its flicks 135-231 ms, the switcher's (56 scenes) 91 ms at 10.1 fps and
+83-126 ms.
+
+## A box that scrolled moves (2026-12-03)
+
+A scroll step repainted the whole box. Now pixie's `scrollDamage` is asked
+first: when a box's content moved by whole panel pixels in a way a move
+reproduces exactly (one flat color behind it, every moved element drawn
+from what pixie keeps: a glyph from the glyph cache, a shape from kept
+coverage, a square box on whole pixels), `svg_frames.nim` moves the box's
+rows and draws only the strip that scrolled in and what else changed;
+when the move is not worth it, the same look gave the damage (the box and
+what changed outside it) and damageRects is not asked; a step of half a
+box that is half the panel or more is drawn whole, nothing compared
+(`docs/jsx-ui.md` "A box that scrolled moves"). In `test_svg_frames.nim`'s
+200x216 list a scrolled picture draws 3,000 to 8,800 pixels where it drew
+43,600.
+
+A moved pixel is only right if the first fill of a shape (drawn directly)
+and its later fills (blitted from kept coverage) are the same pixels. On a
+dithered RGB565 canvas (an ESP32 LCD's) they were not: the rows a fill takes
+through its trapezoid shortcut stored their edge pixels with `setPixel`,
+dithered by their place, and the kept mask's blit stores them undithered. Of
+200 random shapes, 199 differed (7,319 pixels, up to 9 levels); now none do
+(`storeEdge` in pixie's `paths.nim`, 2026-12-04). What is left, on every
+surface, is a mask's rounding: 2 of 200 on RGBX and 4 on 8-bit grey, all of
+them a circle's edge a level off, from coverage computed at another place's
+fraction; making those exact would change every first fill's pixels.
+
+On the ESP-Mosaico (480x480 AMOLED, two buffers), the scene switcher, three
+runs each of three flicks and a 2.4 s drag, the median picture:
+
+| | before | after |
+|---|---|---|
+| slow drag | 102.7 ms (raster 62.3) | 82.8 ms (raster 19.0, look 25.8, move 4.0) |
+| flick 1 | 138.5 ms | 151.9 ms |
+| flick 2 | 87.9 ms | 84.0 ms |
+| flick 3 | 114.3 ms | 112.3 ms |
+
+`render:burst` went from 5.7-6.7 to 6.3-7.3 fps on the first flick,
+9.7-11.0 to 11.0-11.3 on the second and 7.1-7.6 to 8.1 on the third. A
+flick's steps are 150-400 px of a 427 px box, mostly a leap or too little
+left to move; a drag's 20 px steps are where it pays. Both builds have the
+same one-picture stalls of 300-600 ms in the text measure, in some runs and
+not others. They were the fonts folder, asked again every 30 s on the
+render task (2026-12-04): the emoji face's `fileExists` and the families'
+listing, each a walk of the flash's SPIFFS pages, 289 to 293 ms on the
+Mosaico, where the assets are on the flash. Now asked again only after a
+change there (`docs/esp32-fonts.md` "How a scene names a card font").
+
+The switcher had never used the damage repaint on such a board: `drawUi`
+forgot every buffer's record at each render (`rhythmForgetCanvases`), so
+the other buffer never had one and each picture was drawn whole, with no
+look at all. It now forgets only the rectangles' records
+(`forgetPanelRegions(wholeFrames = false)`), which also makes a press in
+the switcher or the scene settings repaint only what it changed there.
+
+The look is per element, and on the S31 it is memory-bound: ~43 us on a
+laptop for a 480x480 grid of ~730 elements, ~20-26 ms for the switcher's
+~460 on the board. Comparing each element's properties field by field,
+where a copy with the other's place was compared before, took 40% off it.
+
+What it costs: +10,256 bytes of the S31 image (3,873,600 to 3,883,856).
+
+Most of what was left was where it looked, not what (2026-12-04). Where a
+pair did not agree, `align` looked for the first element along all of the
+other list, then for the second along all of the first: every row out of
+sight (filled afresh, so never moved) cost a look along the whole list,
+nine looks in ten of the switcher's 6,800 for its 457 elements. It now
+looks for the nearest place where both agree again a few elements on (a
+run that differs where it is: a row's box and its words), along up to 64,
+before it looks both ways at once for the nearer of the two, and it stops
+once the misses already say it is no scroll. In the test's list that is
+at most one look an element. On the ESP-Mosaico, three runs each, the
+median picture:
+
+| | before | after |
+|---|---|---|
+| switcher, slow drag | 83.2 ms (look 25.4) | 69.2 ms (look 11.3) |
+| Browser, slow drag on a long page | 133.6 ms (look 26.7) | 130.2 ms (look 21.0) |
+| Browser, first flick | 337 ms | 316 ms |
+
++352 bytes of the S31 image. The Browser's look is the move's own tests
+of a thousand glyphs, each one `movedAs`.
+
+**Moving from the newer buffer, measured and not kept** (2026-12-04). A
+buffer two renders behind can take a scrolled box from the buffer on the
+glass, one render behind, moved by the one step since. Built with the
+firmware's write count telling the buffers apart (a buffer written while
+it was copied is drawn whole), and only for a step that leapt from the
+buffer's own picture (a slow step moves its own rows, which costs half:
+they were just written, still in the cache). In the test's list a fling
+of 60 px steps drew 19,600 to 29,900 of 48,000 pixels a picture where it
+drew all of them. On the board it is a wash: on the switcher's flicks the
+look at the newer picture (12 to 24 ms) and a copy out of the other
+buffer (5 to 8 ms) cost more than the raster it saves (about 10 ms of a
+step of 90 px and more: a strip of tiles costs nearly what the box does),
+a picture of 172 ms where the leap was 154; on the Browser a leap turned
+into a move saves 30 to 40 ms of 300 to 600. Against the faster look
+alone, the median picture of the switcher's three flicks went 182, 83 and
+106 ms to 133, 79 and 111, the Browser's 316, 365 and 183 to 267, 332 and
+248: the noise of a 300 ms stall here and there. +1,568 bytes. Worth trying again with a look that costs nothing (below).
+
+**Rounded corners** (2026-12-04): a large rounded box filled afresh (too
+large for a kept mask, a store card) and moved by whole rows gives the
+same pixels between its corners every time (300 random boxes on RGBX and
+on dithered RGB565, once the first fill's edges are stored as the kept
+fill's are), and differs in a corner row in 25 and 9 of them. So such a
+box could move all but its corner rows and draw those again. Not built:
+no scene measured here has one in a box that scrolls (the switcher's
+tiles are kept masks, the Browser has none); the Scene store's cards are
+the place to measure it.
+
+## A window that is not due comes back by its records (2026-12-08)
+
+On a desktop of windows (the SenseCAP Indicator, Windows 98, three LCD
+buffers) a tap was four renders: the press, the handler's change, and the
+desktop's next two passes, a second apart. The scene in the window was not
+due in those two, so the rhythm put it back into the buffer being drawn
+from the buffer that held it (`rdRestore`): the whole window copied, 25 ms
+a pass, and the buffer left without a damage record of that rectangle
+(`takePanelRegion`). So the next tap's render into that buffer found no
+record either and copied the window whole again before repainting its
+damage: 21 to 28 ms of `copy` in every tap.
+
+`restorePanelRegion` (`utils/svg_frames.nim`) restores by the two buffers'
+records of the rectangle instead: only what differs between their frames
+is copied, and the buffer's record becomes the source's, so the scene's next
+render there repaints its damage. No record of the source (a scene that is
+no JSX, a buffer written since): the whole copy, as before.
+
+In turn on one board (`set debug 1` for the phases, `debug 0` for the
+totals; base 15e15db98):
+
+| | before | after |
+| --- | --- | --- |
+| Home, a card's tap: the handler's render | 75 ms (68-81) | 54 ms (51-66) |
+| of it `copy` | 21.7 | 0 |
+| Calculator, a key: the handler's render | 63.5 ms (59-69) | 43.5 ms (39-47) |
+| each of the two passes after a tap | 25-27 ms | 9-10 ms (Home), 5-7 ms (Calculator) |
+| render time a tap, all four | 131.5 / 125 ms | 75.5 / 58 ms |
+| DVD Logo Bounce | 29.2 fps | 29.2 fps |
+
++1,008 B of the ESP32-S3 image.
+
 ## Still open
 
 - **A render that is already running is not stopped for a tap** (2026-11-24).
@@ -434,8 +603,18 @@ main's own change since the release: main itself measured 28.
   not the default until a soak under Wi-Fi traffic says it holds.
 - **Refs with setters and a native `frameos.animate`** (a drag or an
   animation without `get()`): new API, needs a design.
-- **Scroll as a row move**: nothing on the bench board scrolls (the
-  switcher's 18 tiles fit), so a scroll step is unmeasured.
+- **A cheaper look at a scroll**: `scrollDamage` still tests every element
+  of the box that scrolled (~11 ms of the switcher's ~460 on an
+  ESP-Mosaico, 21 ms of the Browser's thousand glyphs). Elements parsed
+  from the same nodes as last time (the layout's kept subtrees, a nested
+  `<svg>` whose children came back) need no match, only the move's own
+  tests on `next`; a scene that builds its rows afresh each render (the
+  switcher's tiles) could keep them instead. With the look near nothing,
+  the move from the newer buffer (above, "Moving from the newer buffer")
+  is worth measuring again.
+- **A box with rounded corners that scrolls** is drawn whole: moving all but
+  its corner rows and drawing those would take it (above, "Rounded
+  corners"); measure it on the Scene store first.
 - **The LCD refill off the CPU** (GDMA from the bounce callback,
   `docs/realtime-todo.md` item 1): IDF internals, high risk.
 - The 460 KB image push after a render on a backend-managed frame
@@ -443,6 +622,12 @@ main's own change since the release: main itself measured 28.
 - An e-paper board (Gray8 surface, the reTerminal E1003's touch) and a Pi
   have not been benchmarked with these changes; the cache and blits run on
   every surface and their test covers RGBX, 565 and Gray8.
+- **A border under each row of a box that scrolls**: a `border-b` on every
+  row of the bench's scroll page doubles the look (16 to 35 ms) and takes a
+  drag from 9.4 to 6.9 fps on the ESP-Mosaico ("Scrolling on the hardware
+  bench"). A row of lines alike gives the look many places a row could
+  have come from; finding the move by the rows that differ (text) first
+  might be the way.
 - **A DU's picture at 1 or 2 bits a pixel** (the IT8951): while somebody taps
   every changed tile goes up as 4 bpp and is halftoned to black and white on
   the way, so a whole-panel change is 1.3 MB on a 20 MHz bus, ~0.55 s before

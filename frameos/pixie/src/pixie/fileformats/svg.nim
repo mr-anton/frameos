@@ -16,6 +16,15 @@ type
     viewBoxWidth, viewBoxHeight: float32 # what percentage lengths refer to
     lateData: bool # long path data is read when its element is drawn (parseSvg)
     reuse: bool # nodes handed over again keep their parse (parseSvg's `reuse`)
+    viewports: seq[SvgViewport] # the nested `<svg>`s, outer before inner (scrollDamage)
+
+  SvgViewport = object
+    ## A nested `<svg>` of a parse: its clip in the image's pixels, where its
+    ## user box lands (its transform's translation: a scroll moves it), and
+    ## its elements, `elements[first ..< last]`.
+    clip: Rect
+    tx, ty: float32
+    first, last: int32
 
   SvgNode* {.acyclic.} = ref object
     ## What `parseSvg` reads: an element (`tag`, `attrs`, `children`), a run
@@ -1100,6 +1109,41 @@ proc intersect(a, b: Rect): Rect =
     y = max(a.y, b.y)
   rect(x, y, max(min(a.x + a.w, b.x + b.w) - x, 0), max(min(a.y + a.h, b.y + b.h) - y, 0))
 
+proc nestedViewport(node: SvgNode, props: var SvgProperties): bool =
+  ## A nested `<svg>`'s viewport into `props` (its own, read under what it
+  ## inherits): its content drawn from (x, y), its viewBox (when it has one)
+  ## fitted to width x height, and nothing of it outside that box, whose
+  ## corners an axis-aligned transform keeps a rectangle of the image (a UI's
+  ## scrolled list, its clipped picture). False for a size of 0, which draws
+  ## nothing, as in SVG.
+  let
+    x = parseSvgCoordinate(node.attr("x"))
+    y = parseSvgCoordinate(node.attr("y"))
+    w = parseSvgCoordinate(node.attr("width"))
+    h = parseSvgCoordinate(node.attr("height"))
+    m = props.transform
+  if w <= 0 or h <= 0:
+    return false
+  let
+    a = m * vec2(x, y)
+    b = m * vec2(x + w, y + h)
+    box = rect(min(a.x, b.x), min(a.y, b.y), abs(b.x - a.x), abs(b.y - a.y))
+  props.clip = if props.clip.w < 0: box else: box.intersect(props.clip)
+  # Its user box, read as the document's is (the viewBox, else its
+  # size), onto (x, y, w, h): m times a scale and a move, written out
+  # (nine products where three 3x3 ones were 81).
+  let
+    view = parseSvgViewBox(node, 0, 0)
+    sx = w / view.width
+    sy = h / view.height
+    tx = x - view.minX * sx
+    ty = y - view.minY * sy
+  for r in 0 .. 2:
+    props.transform[0, r] = m[0, r] * sx
+    props.transform[1, r] = m[1, r] * sy
+    props.transform[2, r] = m[0, r] * tx + m[1, r] * ty + m[2, r]
+  true
+
 proc parseSvgElement(
   node: SvgNode, svg: Svg, propertiesStack: var seq[SvgProperties],
   elements: var seq[SvgElement]
@@ -1200,44 +1244,20 @@ proc parseSvgElement(
 
   of "g", "svg":
     var props = node.parseSvgProperties(propertiesStack[^1])
-    if node.tag == "svg":
-      # A nested viewport: its content drawn from (x, y), its viewBox (when
-      # it has one) fitted to width x height, and nothing of it outside that
-      # box, whose corners an axis-aligned transform keeps a rectangle of
-      # the image (a UI's scrolled list, its clipped picture). A size of 0
-      # draws nothing, as in SVG.
-      let
-        x = parseSvgCoordinate(node.attr("x"))
-        y = parseSvgCoordinate(node.attr("y"))
-        w = parseSvgCoordinate(node.attr("width"))
-        h = parseSvgCoordinate(node.attr("height"))
-        m = props.transform
-      if w <= 0 or h <= 0:
-        return
-      let
-        a = m * vec2(x, y)
-        b = m * vec2(x + w, y + h)
-        box = rect(min(a.x, b.x), min(a.y, b.y), abs(b.x - a.x), abs(b.y - a.y))
-      props.clip = if props.clip.w < 0: box else: box.intersect(props.clip)
-      # Its user box, read as the document's is (the viewBox, else its
-      # size), onto (x, y, w, h): m times a scale and a move, written out
-      # (nine products where three 3x3 ones were 81).
-      let
-        view = parseSvgViewBox(node, 0, 0)
-        sx = w / view.width
-        sy = h / view.height
-        tx = x - view.minX * sx
-        ty = y - view.minY * sy
-      for r in 0 .. 2:
-        props.transform[0, r] = m[0, r] * sx
-        props.transform[1, r] = m[1, r] * sy
-        props.transform[2, r] = m[0, r] * tx + m[1, r] * ty + m[2, r]
+    if node.tag == "svg" and not node.nestedViewport(props):
+      return
     propertiesStack.add(props)
+    let at = svg.viewports.len
+    if node.tag == "svg":
+      svg.viewports.add SvgViewport(clip: props.clip, tx: props.transform[2, 0],
+        ty: props.transform[2, 1], first: elements.len.int32)
     if node.tag == "svg" and svg.reuse:
       node.parseViewportChildren(svg, propertiesStack, elements)
     else:
       for child in node.children:
         child.parseSvgElement(svg, propertiesStack, elements)
+    if node.tag == "svg":
+      svg.viewports[at].last = elements.len.int32
     discard propertiesStack.pop()
 
   of "text":
@@ -1453,6 +1473,14 @@ proc parseSvg*(
       if not node.parsedUnder.isNil and
           (node.parsedUnder == under or node.parsedUnder[] == rootProps):
         under = node.parsedUnder
+        if node.tag == "svg":
+          # A viewport that did not move: on the record all the same, for the
+          # frame after it to find if that one scrolled it (scrollDamage).
+          var props = node.parseSvgProperties(rootProps)
+          if node.nestedViewport(props):
+            result.viewports.add SvgViewport(clip: props.clip, tx: props.transform[2, 0],
+              ty: props.transform[2, 1], first: result.elements.len.int32,
+              last: (result.elements.len + node.parsed.len).int32)
         result.elements.add node.parsed
         continue
       let
@@ -1548,123 +1576,442 @@ proc xmlAttrValue(data: string, start, stop: int): string =
         pendingSpace = false
       result.add c
 
-proc parseSvgNodesFast*(data: string): SvgNode {.raises: [].} =
-  ## The elements std/xmlparser reads (with `reportComments`, without
-  ## `reportWhitespace`) for markup made of elements, attributes, comments
-  ## and text, cut out of `data` a value at a time: Nim's parser appends
-  ## every character to its token one by one, which was half the parse of
-  ## an animated logo on an ESP32. For a document without `<text>`, where
-  ## nothing reads text or comments, so neither is kept. nil for anything
-  ## else — an entity, a CR, a NUL, CDATA, a declaration, unquoted or empty
-  ## attributes, a tag that does not close — which the full parser then
-  ## reads, and reports.
-  for c in data:
-    if c in {'&', '\c', '\0'}:
-      return nil
-  let n = data.len
-  var
-    pos = 0
-    stack: seq[SvgNode]
+type
+  XmlToken = enum
+    xtNone, xtText, xtSpace, xtEof, xtStart, xtOpen, xtEnd, xtClose, xtAttr,
+    xtCData, xtComment, xtSpecial, xtPi, xtEntity, xtError
+  XmlState = enum
+    xsStart, xsNormal, xsAttr, xsEmpty, xsError
+  XmlError = enum
+    xeNone = "no error", xeCData = "']]>' expected", xeName = "name expected",
+    xeSemicolon = "';' expected", xePi = "'?>' expected", xeGt = "'>' expected",
+    xeEq = "'=' expected", xeQuote = "'\"' or \"'\" expected",
+    xeComment = "'-->' expected"
+  SvgXmlReader = object
+    ## std/parsexml's tokenizer (with `reportComments`) over the markup in
+    ## place: a token's text is cut out of it a run at a time, where std adds
+    ## it a character at a time (half the parse of an animated logo on an
+    ## ESP32 was that). A NUL ends the markup, as it ends std's.
+    data: ptr string
+    buf: ptr UncheckedArray[char] # the data's characters, read unchecked
+    n, pos: int
+    state: XmlState
+    err: XmlError      # the last error, kept as std keeps it
+    spaces: bool       # every run of white space is a token (reportWhitespace)
+    keep: bool         # text is read (a document with `<text>`)
+    kind: XmlToken
+    a, b, saved: string # the token's name or text, an attribute's value
+    savedEmpty: bool
 
-  template skipSpace() =
-    while pos < n and data[pos] in xmlSpace:
-      inc pos
+template at(r: SvgXmlReader, i: int): char =
+  (if i < r.n: r.buf[i] else: '\0')
 
-  template skipName() =
-    if pos < n and data[pos] in xmlNameStart:
-      inc pos
-      while pos < n and data[pos] in xmlNameChar:
-        inc pos
+proc fail(r: var SvgXmlReader, err: XmlError) {.inline.} =
+  r.err = err
+  r.state = xsError
 
-  while pos < n:
-    let c = data[pos]
-    if c in xmlSpace:
-      skipSpace()
-      continue
-    if c != '<':
-      if stack.len == 0:
-        return nil # text outside the root element: an error to std
-      pos = data.find('<', pos)
-      if pos < 0:
-        pos = n
-      continue
-    if pos + 1 >= n:
-      return nil
-    case data[pos + 1]
-    of '/':
-      pos += 2
-      let start = pos
-      skipName()
-      let name = data[start ..< pos]
-      skipSpace()
-      if pos >= n or data[pos] != '>' or stack.len == 0 or stack[^1].tag != name:
-        return nil
-      inc pos
-      let closed = stack.pop()
-      if stack.len == 0:
-        return closed # std reads no further than the root element
-    of '!':
-      if not data.continuesWith("<!--", pos):
-        return nil # CDATA or a declaration
-      let stop = data.find("-->", pos + 4)
-      if stop < 0:
-        return nil
-      pos = stop + 3
-    of '?':
-      let stop = data.find("?>", pos + 2)
-      if stop < 0:
-        return nil
-      pos = stop + 2 # a processing instruction: std ignores it
-    else:
-      inc pos
-      let start = pos
-      skipName()
-      if pos == start:
-        return nil
-      let element = SvgNode(tag: data[start ..< pos])
-      skipSpace()
-      while pos < n and data[pos] in xmlNameStart:
-        let keyStart = pos
-        skipName()
-        let key = data[keyStart ..< pos]
-        skipSpace()
-        if pos >= n or data[pos] != '=':
-          return nil
-        inc pos
-        skipSpace()
-        if pos >= n or data[pos] notin {'"', '\''}:
-          return nil
-        let quote = data[pos]
-        inc pos
-        let stop = data.find(quote, pos)
-        if stop < 0:
-          return nil
-        # std keeps the last of a repeated attribute
-        element.setAttr(key, xmlAttrValue(data, pos, stop))
-        pos = stop + 1
-        skipSpace()
-      var empty = false
-      if pos < n and data[pos] == '/':
-        empty = true
-        inc pos
-      if pos >= n or data[pos] != '>':
-        return nil
-      inc pos
-      if stack.len > 0:
-        stack[^1].children.add element
-      if empty:
-        if stack.len == 0:
-          return element
+proc addRun(r: SvgXmlReader, dest: var string, start, stop: int) =
+  ## `data[start ..< stop]` with every CR LF and lone CR one LF, as std
+  ## reads them.
+  let at = dest.len
+  if stop <= start:
+    return
+  dest.setLen(at + stop - start)
+  copyMem(dest[at].addr, r.buf[start].addr, stop - start)
+  if '\c' in dest.toOpenArray(at, dest.high):
+    var j = at
+    var i = at
+    while i < dest.len:
+      if dest[i] == '\c':
+        dest[j] = '\L'
+        if i + 1 < dest.len and dest[i + 1] == '\L':
+          inc i
       else:
-        stack.add element
-  nil # the root element never closed
+        dest[j] = dest[i]
+      inc i
+      inc j
+    dest.setLen(j)
+
+proc skipSpace(r: var SvgXmlReader) =
+  while r.at(r.pos) in xmlSpace:
+    inc r.pos
+
+proc readName(r: var SvgXmlReader, dest: var string) =
+  let start = r.pos
+  if r.at(r.pos) notin xmlNameStart:
+    r.fail(xeName)
+    return
+  inc r.pos
+  while r.at(r.pos) in xmlNameChar:
+    inc r.pos
+  let at = dest.len # a name has no line end in it
+  dest.setLen(at + r.pos - start)
+  copyMem(dest[at].addr, r.buf[start].addr, r.pos - start)
+
+proc readUntil(r: var SvgXmlReader, stop: string, err: XmlError, dest: var string, keep: bool) =
+  ## Up to `stop`, which is read past; what came before it into `dest`.
+  var i = r.data[].find(stop, r.pos)
+  if i < 0 or i >= r.n:
+    i = r.n
+    r.fail(err)
+  if keep:
+    r.addRun(dest, r.pos, i)
+  r.pos = min(i + stop.len, r.n)
+
+proc readEntity(r: var SvgXmlReader, dest: var string) =
+  ## `&…;` at pos, what it stands for added to `dest`.
+  var pos = r.pos + 1
+  r.kind = xtText
+  template named(word: string, value: char): bool =
+    r.data[].continuesWith(word, pos) and pos + word.len <= r.n and
+      (dest.add value; pos += word.len - 1; true)
+  if r.at(pos) == '#':
+    var value = 0
+    inc pos
+    if r.at(pos) == 'x':
+      inc pos
+      while true:
+        let c = r.at(pos)
+        let digit = case c
+          of '0'..'9': ord(c) - ord('0')
+          of 'a'..'f': ord(c) - ord('a') + 10
+          of 'A'..'F': ord(c) - ord('A') + 10
+          else: -1
+        if digit < 0:
+          break
+        value = min((value shl 4) or digit, int32.high.int)
+        inc pos
+    else:
+      while r.at(pos) in {'0'..'9'}:
+        value = min(value * 10 + ord(r.at(pos)) - ord('0'), int32.high.int)
+        inc pos
+    dest.add Rune(value).toUTF8
+  elif named("lt;", '<') or named("gt;", '>') or named("amp;", '&') or
+      named("apos;", '\'') or named("quot;", '"'):
+    discard
+  else:
+    r.pos = pos
+    var name: string
+    r.readName(name)
+    pos = r.pos
+    if r.err != xeName and r.at(pos) == ';':
+      r.kind = xtEntity
+    else:
+      dest.add '&'
+    dest.add name
+  if r.at(pos) == ';':
+    inc pos
+  else:
+    r.err = xeSemicolon # benign: std goes on
+  r.pos = pos
+
+proc readToken(r: var SvgXmlReader) =
+  r.kind = xtError
+  r.a.setLen(0)
+  let c = r.at(r.pos)
+  case c
+  of '<':
+    case r.at(r.pos + 1)
+    of '/':
+      r.pos += 2
+      r.readName(r.a)
+      r.skipSpace()
+      if r.at(r.pos) == '>':
+        inc r.pos
+      else:
+        r.fail(xeGt)
+      r.kind = xtEnd
+    of '!':
+      if r.data[].continuesWith("<![CDATA[", r.pos) and r.pos + 9 <= r.n:
+        r.pos += 9
+        r.readUntil("]]>", xeCData, r.a, r.keep)
+        r.kind = xtCData
+      elif r.at(r.pos + 2) == '-' and r.at(r.pos + 3) == '-':
+        r.pos += 4
+        r.readUntil("-->", xeComment, r.a, false)
+        r.kind = xtComment
+      else:
+        # A declaration, the < and > inside it counted.
+        r.pos += 2
+        var open = 0
+        while true:
+          let d = r.at(r.pos)
+          if d == '\0':
+            r.fail(xeGt)
+            break
+          inc r.pos
+          if d == '<':
+            inc open
+          elif d == '>':
+            if open <= 0:
+              break
+            dec open
+        r.kind = xtSpecial
+    of '?':
+      r.pos += 2
+      r.readName(r.a)
+      var rest: string
+      r.readUntil("?>", xePi, rest, false)
+      r.kind = xtPi
+    else:
+      inc r.pos
+      r.readName(r.a)
+      if r.a.len == 0:
+        r.kind = xtText
+        r.a.add '<'
+        return
+      r.skipSpace()
+      if r.at(r.pos) in xmlNameStart:
+        r.kind = xtOpen
+        r.state = xsAttr
+        r.saved = r.a
+        r.savedEmpty = false
+      else:
+        r.kind = xtStart
+        let slash = r.at(r.pos) == '/'
+        if slash:
+          inc r.pos
+        if slash and r.at(r.pos) == '>':
+          inc r.pos
+          r.state = xsEmpty
+          r.saved.setLen(0)
+          r.savedEmpty = true
+        elif r.at(r.pos) == '>':
+          inc r.pos
+        else:
+          r.fail(xeGt)
+  of ' ', '\t', '\c', '\L':
+    let start = r.pos
+    r.skipSpace()
+    if r.keep:
+      r.addRun(r.a, start, r.pos)
+    r.kind = xtSpace
+  of '\0':
+    r.kind = xtEof
+  of '&':
+    r.readEntity(r.a)
+  else:
+    let start = r.pos
+    while r.at(r.pos) notin {'<', '&', '\0'}:
+      inc r.pos
+    if r.keep:
+      r.addRun(r.a, start, r.pos)
+    r.kind = xtText
+
+proc readAttribute(r: var SvgXmlReader) =
+  r.kind = xtAttr
+  r.a.setLen(0)
+  r.b.setLen(0)
+  r.readName(r.a)
+  if r.a.len == 0:
+    r.fail(xeGt)
+    return
+  r.skipSpace()
+  if r.at(r.pos) != '=':
+    r.fail(xeEq)
+    return
+  inc r.pos
+  r.skipSpace()
+  let quote = r.at(r.pos)
+  if quote in {'"', '\''}:
+    inc r.pos
+    var stop = r.data[].find(quote, r.pos)
+    if stop < 0 or stop >= r.n:
+      stop = r.n
+    # One look at the value: whether it has entities, and whether it is
+    # already what std makes of it (no white space to fold).
+    var
+      entities = false
+      plain = true
+    for i in r.pos ..< stop:
+      case r.buf[i]
+      of '&':
+        entities = true
+        break
+      of '\t', '\c', '\L':
+        plain = false
+      of ' ':
+        if i + 1 == stop or r.buf[i + 1] == ' ':
+          plain = false
+      else:
+        discard
+    if plain and not entities:
+      r.b.setLen(stop - r.pos)
+      if stop > r.pos:
+        copyMem(r.b[0].addr, r.buf[r.pos].addr, stop - r.pos)
+    elif not entities:
+      r.b = xmlAttrValue(r.data[], r.pos, stop)
+    else:
+      var space = false
+      while r.pos < stop:
+        let c = r.at(r.pos)
+        if c == '&':
+          if space:
+            r.b.add ' '
+            space = false
+          r.readEntity(r.b)
+        elif c in xmlSpace:
+          space = true
+          inc r.pos
+        else:
+          if space:
+            r.b.add ' '
+            space = false
+          r.b.add c
+          inc r.pos
+      r.kind = xtAttr # readEntity set it
+    r.pos = stop
+    if stop >= r.n:
+      r.fail(xeQuote)
+    else:
+      inc r.pos
+  else:
+    r.fail(xeQuote)
+    while r.at(r.pos) != '>' and r.at(r.pos) > ' ':
+      r.b.add r.at(r.pos)
+      inc r.pos
+  r.skipSpace()
+
+proc nextToken(r: var SvgXmlReader) =
+  ## The next token: one white space is only after text, a comment or an
+  ## entity, unless every run is one.
+  while true:
+    let last = r.kind
+    r.readToken()
+    if r.kind != xtSpace or r.spaces or last in {xtText, xtComment, xtEntity}:
+      break
+
+proc next(r: var SvgXmlReader) =
+  case r.state
+  of xsError:
+    r.kind = xtError
+    r.state = xsNormal
+  of xsAttr:
+    case r.at(r.pos)
+    of '>':
+      r.kind = xtClose
+      inc r.pos
+      r.state = xsNormal
+    of '/':
+      inc r.pos
+      if r.at(r.pos) == '>':
+        r.kind = xtClose
+        inc r.pos
+        r.state = xsEmpty
+      else:
+        r.fail(xeGt) # the token stays what it was, as std's does
+    else:
+      r.readAttribute()
+  of xsEmpty:
+    r.state = xsNormal
+    r.kind = xtEnd
+    if not r.savedEmpty:
+      r.a = r.saved
+  of xsStart, xsNormal:
+    let first = r.state == xsStart
+    r.state = xsNormal
+    r.nextToken()
+    if first and r.kind == xtPi and r.a == "xml":
+      r.nextToken() # the declaration, read past even when it failed
+
+proc raiseXml(r: SvgXmlReader, message: string) {.noreturn.} =
+  ## std's first error, and where the reader was.
+  var line = 1
+  var lineStart = 0
+  var i = 0
+  while i < r.pos:
+    let c = r.data[][i]
+    if c == '\c' or c == '\L':
+      if c == '\c' and i + 1 < r.pos and r.data[][i + 1] == '\L':
+        inc i
+      inc line
+      lineStart = i + 1
+    inc i
+  raise newException(PixieError, "Invalid SVG at line " & $line & ", column " &
+    $(r.pos - lineStart) & ": " & message)
+
+proc readNode(r: var SvgXmlReader): SvgNode =
+  ## What the token at hand starts, nil for what parseSvg has no use for.
+  case r.kind
+  of xtText, xtSpace, xtCData:
+    if r.keep:
+      result = SvgNode(text: move r.a)
+    r.next()
+  of xtEntity:
+    if r.keep:
+      result = SvgNode(tag: "&", text: svgEntityText(r.a))
+    r.next()
+  of xtComment, xtPi, xtSpecial:
+    r.next()
+  of xtStart, xtOpen:
+    result = SvgNode(tag: r.a)
+    let opened = r.kind == xtOpen
+    r.next()
+    if opened:
+      while r.kind == xtAttr:
+        result.setAttr(r.a, r.b) # the last of a repeated one, as std
+        r.next()
+      if r.kind == xtError:
+        r.raiseXml($r.err)
+      if r.kind != xtClose:
+        r.raiseXml("'>' expected")
+      r.next()
+    while true:
+      case r.kind
+      of xtEnd:
+        if r.a != result.tag:
+          break
+        r.next()
+        return
+      of xtEof:
+        break
+      else:
+        let child = r.readNode()
+        if child != nil:
+          result.children.add child
+    r.raiseXml("</" & result.tag & "> expected")
+  of xtEnd:
+    r.raiseXml("unexpected ending tag: " & r.a)
+  of xtError:
+    r.raiseXml($r.err)
+  of xtAttr, xtClose:
+    r.raiseXml("<some_tag> expected")
+  of xtNone, xtEof:
+    discard
+
+proc parseSvgNodes*(data: string): SvgNode {.raises: [PixieError].} =
+  ## Parses SVG markup into the node tree parseSvg reads: what std/xmlparser
+  ## reads (with `reportComments`), its first error raised with where it was.
+  ## The text and its white space are kept only in a document with `<text>`
+  ## (as `reportWhitespace`: inside `<text>` the space in `…</tspan> tail`
+  ## is content); nothing reads them in any other.
+  var r = SvgXmlReader(data: data.unsafeAddr, n: data.len)
+  if data.len > 0:
+    r.buf = cast[ptr UncheckedArray[char]](data[0].unsafeAddr)
+  let nul = data.find('\0')
+  if nul >= 0:
+    r.n = nul
+  r.keep = data.holdsText()
+  r.spaces = r.keep
+  while true:
+    r.next()
+    case r.kind
+    of xtStart, xtOpen:
+      return r.readNode()
+    of xtComment, xtSpace, xtSpecial, xtPi:
+      discard
+    of xtError:
+      r.raiseXml($r.err)
+    else:
+      r.raiseXml("<some_tag> expected")
 
 proc parseSvgXml*(data: string): XmlNode {.raises: [PixieError].} =
-  ## Parses SVG markup into XML the way `parseSvg` reads it: with the
-  ## whitespace that follows a closing tag when the document has text (Nim's
-  ## parser drops it otherwise, and inside `<text>` the space in
-  ## `…</tspan> tail` is content). parseSvgNodes is the faster way to the
-  ## same drawing.
+  ## Parses SVG markup into std/xmltree's XML the way `parseSvg` reads it:
+  ## with the whitespace that follows a closing tag when the document has
+  ## text (Nim's parser drops it otherwise, and inside `<text>` the space in
+  ## `…</tspan> tail` is content). parseSvgNodes reads the same markup into
+  ## the same nodes without std/xmlparser (nothing on a frame links it, 9 KB
+  ## of an ESP32 image); this is what its tests compare it with.
   try:
     var options = {reportComments}
     if data.holdsText():
@@ -1674,17 +2021,6 @@ proc parseSvgXml*(data: string): XmlNode {.raises: [PixieError].} =
     raise e
   except:
     raise currentExceptionAsPixieError()
-
-proc parseSvgNodes*(data: string): SvgNode {.raises: [PixieError].} =
-  ## Parses SVG markup into the node tree parseSvg reads. Markup without
-  ## text, entities or declarations — what an app writes — is read straight
-  ## into nodes (parseSvgNodesFast); anything else goes through std/xmlparser
-  ## (parseSvgXml), whose errors are the ones reported.
-  if not data.holdsText():
-    result = parseSvgNodesFast(data)
-    if result != nil:
-      return
-  result = parseSvgXml(data).toSvgNode()
 
 proc parseSvg*(data: string, width = 0, height = 0): Svg {.raises: [PixieError].} =
   ## Parse SVG data. Defaults to the SVG's view box size.
@@ -2186,6 +2522,51 @@ proc addBox(boxes: var seq[Rect], box: Rect) =
       inc i
   boxes.add box
 
+proc changedGradients(previous, next: Svg): seq[string] =
+  ## The ids of the gradients defined differently in the two, or in one only.
+  for id, gradient in previous.gradients:
+    if id notin next.gradients or next.gradients.getOrDefault(id) != gradient:
+      result.add id
+  for id in next.gradients.keys:
+    if id notin previous.gradients:
+      result.add id
+
+proc paintChanged(element: SvgElement, changed: seq[string]): bool =
+  ## Whether the element is filled with one of the `changed` gradients.
+  changed.len > 0 and element.props.fill.startsWith("url(#") and
+    element.props.fill.find(")") > 5 and
+    element.props.fill[5 ..< element.props.fill.find(")")] in changed
+
+proc pixelBoxes(boxes: var seq[Rect], maxRects, width, height: int): seq[tuple[x, y, w, h: int]] =
+  ## `boxes` (each joined with those it meets already) as at most `maxRects`
+  ## boxes of whole pixels in the `width` x `height` image: past that many,
+  ## the two whose join adds the least area are joined.
+  while boxes.len > max(maxRects, 1):
+    var
+      best = float32.high
+      bi, bj: int
+    for i in 0 ..< boxes.len:
+      for j in i + 1 ..< boxes.len:
+        let
+          joined = boxes[i].join(boxes[j])
+          added = joined.w * joined.h - boxes[i].w * boxes[i].h - boxes[j].w * boxes[j].h
+        if added < best:
+          best = added
+          bi = i
+          bj = j
+    let joined = boxes[bi].join(boxes[bj])
+    boxes.delete(bj)
+    boxes.delete(bi)
+    boxes.addBox(joined)
+  for box in boxes:
+    let
+      x0 = clamp(floor(box.x).int, 0, width)
+      y0 = clamp(floor(box.y).int, 0, height)
+      x1 = clamp(ceil(box.x + box.w).int, 0, width)
+      y1 = clamp(ceil(box.y + box.h).int, 0, height)
+    if x1 > x0 and y1 > y0:
+      result.add((x0, y0, x1 - x0, y1 - y0))
+
 proc damageRects*(
   previous, next: Svg, width, height: int, maxRects = 4
 ): tuple[full: bool, rects: seq[tuple[x, y, w, h: int]]] {.raises: [].} =
@@ -2231,19 +2612,9 @@ proc damageRects*(
       element.props.clip.y + element.props.clip.h <= whole.y + whole.h
   template a: untyped = previous.elements
   template b: untyped = next.elements
-  var changedGradients: seq[string]
-  for id, gradient in previous.gradients:
-    if id notin next.gradients or next.gradients.getOrDefault(id) != gradient:
-      changedGradients.add id
-  for id in next.gradients.keys:
-    if id notin previous.gradients:
-      changedGradients.add id
-  proc paintChanged(element: SvgElement): bool =
-    changedGradients.len > 0 and element.props.fill.startsWith("url(#") and
-      element.props.fill.find(")") > 5 and
-      element.props.fill[5 ..< element.props.fill.find(")")] in changedGradients
+  let changed = changedGradients(previous, next)
   template same(i, j: int): bool =
-    sameElement(previous, i, next, j) and not paintChanged(previous.elements[i])
+    sameElement(previous, i, next, j) and not previous.elements[i].paintChanged(changed)
   var boxes: seq[Rect]
   proc add(boxes: var seq[Rect], svg: Svg, i: int) {.raises: [PixieError].} =
     let element = svg.elements[i]
@@ -2305,31 +2676,7 @@ proc damageRects*(
           inc j
   except:
     return (true, @[(0, 0, width, height)])
-  while boxes.len > max(maxRects, 1):
-    var
-      best = float32.high
-      bi, bj: int
-    for i in 0 ..< boxes.len:
-      for j in i + 1 ..< boxes.len:
-        let
-          joined = boxes[i].join(boxes[j])
-          added = joined.w * joined.h - boxes[i].w * boxes[i].h - boxes[j].w * boxes[j].h
-        if added < best:
-          best = added
-          bi = i
-          bj = j
-    let joined = boxes[bi].join(boxes[bj])
-    boxes.delete(bj)
-    boxes.delete(bi)
-    boxes.addBox(joined)
-  for box in boxes:
-    let
-      x0 = clamp(floor(box.x).int, 0, width)
-      y0 = clamp(floor(box.y).int, 0, height)
-      x1 = clamp(ceil(box.x + box.w).int, 0, width)
-      y1 = clamp(ceil(box.y + box.h).int, 0, height)
-    if x1 > x0 and y1 > y0:
-      result.rects.add((x0, y0, x1 - x0, y1 - y0))
+  result.rects = boxes.pixelBoxes(maxRects, width, height)
 
 proc damage*(
   previous, next: Svg, width, height: int
@@ -2343,6 +2690,382 @@ proc damage*(
     return (false, 0, 0, 0, 0)
   let r = found.rects[0]
   (false, r.x, r.y, r.w, r.h)
+
+type ScrollDamage* = object
+  ## What `scrollDamage` found: a viewport whose content moved by whole pixels.
+  found*: bool
+  x*, y*, w*, h*: int ## the viewport's pixels, whose picture moves
+  dx*, dy*: int       ## by this much
+  rects*: seq[tuple[x, y, w, h: int]]
+    ## Then repainted: what scrolled in, and everything else that changed.
+  still*: seq[tuple[x, y, w, h: int]]
+    ## Without the move: the viewport and everything else that changed (no
+    ## damageRects needed). Empty when the content was not looked at.
+  leap*: bool
+    ## The viewport moved by `most` of its size or more (x .. dy say how):
+    ## nothing looked at, and `found` false.
+
+proc overlaps(a, b: Rect): bool =
+  ## The two share pixels (an area, not an edge).
+  a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+
+proc onWholePixels(props: SvgProperties): bool =
+  ## A square-cornered rect whose edges land between pixels: every pixel it
+  ## touches wholly covered, the same wherever whole pixels move it.
+  let m = props.transform
+  if not props.isRect or m[0, 1] != 0 or m[1, 0] != 0:
+    return false
+  let
+    a = m * vec2(props.rectX, props.rectY)
+    b = m * vec2(props.rectX + props.rectW, props.rectY + props.rectH)
+  a.x == round(a.x) and a.y == round(a.y) and b.x == round(b.x) and b.y == round(b.y)
+
+proc movedAs(a, b: SvgElement, d: Vec2, clip: Rect, width, height: int): bool =
+  ## Whether `b` draws exactly what `a` drew `d` further on (whole pixels),
+  ## inside the viewport `clip`, which stayed, on a `width` x `height`
+  ## target: the same shape and paint, its translation `d` on, its clip the
+  ## viewport's or its own moved by `d`, and drawn from what pixie keeps (a
+  ## glyph from the glyph cache, a shape from kept coverage) both times. The
+  ## differences are exact (in float64, where two float32 differ exactly):
+  ## an element whose place picked up a rounding is drawn afresh. A picture
+  ## or a gradient never moves: a dithered canvas stores what they paint by
+  ## its place on the panel.
+  if not a.late.isNil or not b.late.isNil:
+    return false
+  template pa: untyped = a.props
+  template pb: untyped = b.props
+  if pb.transform[2, 0].float64 - pa.transform[2, 0].float64 != d.x.float64 or
+      pb.transform[2, 1].float64 - pa.transform[2, 1].float64 != d.y.float64:
+    return false
+  if not pa.image.isNil or pa.fill.startsWith("url(") or
+      (pa.strokeWidth > 0 and pa.stroke.a > 0):
+    # A picture or a gradient: a dithered canvas stores them by their place.
+    # A stroke: its outline is made where it is drawn, its rounding with it.
+    return false
+  if a.path.isGlyph:
+    # The glyph cache blits a kept mask at a whole pixel: the same pixels
+    # wherever it goes, and the same mask if it lands on the same quarter.
+    # An outline filled where it lands rounds by where that is.
+    if not a.path.fromGlyphCache(pa.transform) or
+        glyphPlace(pb.transform[2, 0]) - glyphPlace(pa.transform[2, 0]) != 4 * d.x.int or
+        glyphPlace(pb.transform[2, 1]) - glyphPlace(pa.transform[2, 1]) != 4 * d.y.int:
+      return false
+  elif a.path.isMoving or b.path.isMoving:
+    # Snapped to quarter pixels or not by what the path went through since.
+    return false
+  elif not (pa.onWholePixels and pb.onWholePixels) and
+      not (a.path.fromCoverageCache(pa.transform, width, height) and
+        b.path.fromCoverageCache(pb.transform, width, height)):
+    # Filled afresh (too large for a mask, mostly off the target): its
+    # outline rounds by where it lands, and a dithered canvas stores its
+    # antialiased edge by its place.
+    return false
+  if pa.clip == clip:
+    if pb.clip != clip:
+      return false
+  elif pa.clip.w != pb.clip.w or pa.clip.h != pb.clip.h or
+      pb.clip.x.float64 - pa.clip.x.float64 != d.x.float64 or
+      pb.clip.y.float64 - pa.clip.y.float64 != d.y.float64 or
+      min(pa.clip.x, pb.clip.x) < 0 or min(pa.clip.y, pb.clip.y) < 0:
+    # A box that clips inside it, moved with what it holds; on the canvas,
+    # where its edge rounds to the same pixel either way.
+    return false
+  # Everything else the same, field by field: a copy of `a`'s properties with
+  # `b`'s place was 40% of a scroll's look, its strings copied for each.
+  if not sameCommands(a.path, b.path):
+    return false
+  for name, x, y in fieldPairs(pa, pb):
+    when name == "transform":
+      for i in 0 .. 2:
+        for j in 0 .. 2:
+          if (i != 2 or j == 2) and x[i, j] != y[i, j]: # [2, 0], [2, 1]: the place, above
+            return false
+    elif name != "clip": # above
+      if x != y:
+        return false
+  true
+
+proc align(
+  ia0, ia1, ib0, ib1: int, same: proc(i, j: int): bool {.raises: [].},
+  onlyA, onlyB: proc(i: int) {.raises: [PixieError].},
+  lost: proc(): bool {.raises: [].} = nil
+) {.raises: [PixieError].} =
+  ## Elements `ia0 ..< ia1` of one parse against `ib0 ..< ib1` of another,
+  ## matched in order (damageRects' way, `same` saying which agree); the
+  ## ones left over to `onlyA` and `onlyB`, until `lost` says the rest does
+  ## not matter. Where a pair does not agree, the nearest place the two agree
+  ## again: a few added or removed, or a run that differs where it is (a
+  ## row lit: its box and its words; a shape out of sight that is filled
+  ## afresh, so it never moves), then, a few times, a look both ways at once
+  ## for the nearer: the pieces of a long list built and let go as it
+  ## scrolls are hundreds of elements at a time.
+  ##
+  ## Every way of matching in order gives a right answer (what is left over
+  ## is drawn where it was and where it is); what the order of the looks
+  ## decides is the cost. A look to the end first, both ways in full, was
+  ## nine `same` in ten of an ESP-Mosaico scene switcher's look at a scroll
+  ## (6,800 for 457 elements, 21 ms) and two in three of the Browser's on a
+  ## long page: every element just out of sight took one.
+  const
+    Resync = 8
+    LongRun = 64 # a run that differs in place, looked along
+    LongLooks = 8
+  var
+    i = ia0
+    j = ib0
+    looks = 0
+  while i < ia1 or j < ib1:
+    if i < ia1 and j < ib1 and same(i, j):
+      inc i
+      inc j
+      continue
+    if not lost.isNil and lost():
+      return
+    var added, removed, replaced = 0
+    for k in 1 .. Resync:
+      if i < ia1 and j + k < ib1 and same(i, j + k):
+        added = k
+      elif j < ib1 and i + k < ia1 and same(i + k, j):
+        removed = k
+      elif i + k < ia1 and j + k < ib1 and same(i + k, j + k):
+        replaced = k
+      if added + removed + replaced > 0:
+        break
+    if added + removed + replaced == 0:
+      var k = Resync + 1
+      while k <= LongRun and i + k < ia1 and j + k < ib1:
+        if same(i + k, j + k):
+          replaced = k
+          break
+        inc k
+    if replaced == 0 and added + removed == 0 and i < ia1 and j < ib1 and looks < LongLooks:
+      inc looks
+      var
+        k = j + Resync + 1
+        l = i + Resync + 1
+      while k < ib1 or l < ia1:
+        if k < ib1:
+          if same(i, k):
+            added = k - j
+            break
+          inc k
+        if l < ia1:
+          if same(l, j):
+            removed = l - i
+            break
+          inc l
+    if replaced > 0:
+      for _ in 1 .. replaced:
+        onlyA(i)
+        inc i
+        onlyB(j)
+        inc j
+    elif added > 0:
+      for _ in 1 .. added:
+        onlyB(j)
+        inc j
+    elif removed > 0:
+      for _ in 1 .. removed:
+        onlyA(i)
+        inc i
+    else:
+      if i < ia1:
+        onlyA(i)
+        inc i
+      if j < ib1:
+        onlyB(j)
+        inc j
+
+when defined(testing):
+  var scrollLooksForTest*: tuple[calls, elements: int]
+    ## The last scrollDamage's looks at a pair of its content (`movedAs`),
+    ## and the content's elements in both parses (FrameOS's tests).
+
+proc scrollDamage*(
+  previous, next: Svg, width, height: int, maxRects = 4, most = 1'f32
+): ScrollDamage {.raises: [].} =
+  ## A box that scrolled, as a move: when a nested `<svg>` of `next` is one of
+  ## `previous` (the same clip) whose content moved by whole pixels, and
+  ## moving the pixels of a `width` x `height` target that holds exactly what
+  ## `previous` rendered, then repainting `rects`, leaves it exactly as a
+  ## whole render of `next` would (the boxes damageRects would give hold the
+  ## whole viewport). What must hold for that, else `found` is false:
+  ##
+  ## - Behind the content, inside the viewport, one flat color: the topmost
+  ##   element under it that covers the viewport is an opaque solid
+  ##   square-cornered fill, the same in both. Anything between that and the
+  ##   content (a rounded box, a gradient, a picture fixed behind it) is
+  ##   repainted where it is and where its pixels moved to, and so is
+  ##   anything drawn over the viewport (a scroll bar, an overlay).
+  ## - The content: matched in order with elements of `previous` that draw
+  ##   the same moved by the same whole pixels (`movedAs`): a glyph from the
+  ##   glyph cache, a shape from kept coverage or a square box on whole
+  ##   pixels. One that is new, gone, changed, a picture, a gradient, a
+  ##   stroke or a shape filled afresh (too large for a mask, mostly off the
+  ##   target) is repainted where it is in `next` and where `previous`'s
+  ##   moved to.
+  ## - Everything outside the viewport: matched as damageRects matches it.
+  ##
+  ## A move is no good on a canvas whose stores depend on the place (a
+  ## sixteen-grey one dithers by position): the caller decides by format,
+  ## and by what each costs: `still` is the damage if nothing moves. A step
+  ## of `most` of the viewport's size or more is a `leap`, the content not
+  ## looked at: what a move would save of it is less than the look costs.
+  ## What the cache's history decides is not asked: a shape's first fill,
+  ## before its coverage is kept, can differ in an edge pixel from the kept
+  ## coverage's blend, and a move carries that pixel along as the damage
+  ## repaint leaves it in place.
+  if previous.isNil or next.isNil or width <= 0 or height <= 0:
+    return
+  # The viewport: the first of `next` that one of `previous` with the same
+  # clip is the same as, moved by whole pixels.
+  var va, vb = -1
+  var d: Vec2
+  block finding:
+    for j in 0 ..< next.viewports.len:
+      template n: untyped = next.viewports[j]
+      if n.last <= n.first or n.clip.w <= 0 or n.clip.h <= 0 or
+          n.clip.x != round(n.clip.x) or n.clip.y != round(n.clip.y) or
+          n.clip.w != round(n.clip.w) or n.clip.h != round(n.clip.h):
+        continue # a box with no content, or edges a pixel shares
+      for i in 0 ..< previous.viewports.len:
+        template p: untyped = previous.viewports[i]
+        if p.clip != n.clip or p.last <= p.first:
+          continue
+        let
+          mx = n.tx.float64 - p.tx.float64
+          my = n.ty.float64 - p.ty.float64
+        # Any whole-pixel step (bounded for the conversion to pixels below):
+        # one of most of the box is a leap.
+        if (mx != 0 or my != 0) and mx == round(mx) and my == round(my) and
+            abs(mx) < 1e6 and abs(my) < 1e6:
+          (va, vb, d) = (i, j, vec2(mx.float32, my.float32))
+          break finding
+  if va < 0:
+    return
+  let
+    clip = next.viewports[vb].clip
+    (a0, a1) = (previous.viewports[va].first.int, previous.viewports[va].last.int)
+    (b0, b1) = (next.viewports[vb].first.int, next.viewports[vb].last.int)
+    x0 = clamp(round(clip.x).int, 0, width)
+    y0 = clamp(round(clip.y).int, 0, height)
+    x1 = clamp(round(clip.x + clip.w).int, 0, width)
+    y1 = clamp(round(clip.y + clip.h).int, 0, height)
+    (dx, dy) = (d.x.int, d.y.int)
+  (result.x, result.y, result.w, result.h, result.dx, result.dy) = (x0, y0, x1 - x0, y1 - y0, dx, dy)
+  if x1 - x0 <= 0 or y1 - y0 <= 0:
+    return
+  if abs(dx).float32 >= most * (x1 - x0).float32 or abs(dy).float32 >= most * (y1 - y0).float32 or
+      x1 - x0 <= abs(dx) or y1 - y0 <= abs(dy):
+    # Nothing, or too little, left in sight to move.
+    result.leap = true
+    return
+  let window = rect(x0.float32, y0.float32, (x1 - x0).float32, (y1 - y0).float32)
+  template a: untyped = previous.elements
+  template b: untyped = next.elements
+  var
+    boxes: seq[Rect]
+    misses = 0
+  const MaxMisses = 64
+    # Changes in sight past which it is not a scroll: the viewport is
+    # repainted, and their boxes (each joined with the rest) go unmade.
+  proc inWindow(box: Rect): Rect =
+    box.intersect(window)
+  proc moved(box: Rect): Rect =
+    rect(box.x + d.x, box.y + d.y, box.w, box.h).intersect(window)
+  proc addArea(boxes: var seq[Rect], box: Rect) =
+    if box.w > 0 and box.h > 0:
+      boxes.addBox(box)
+  proc visible(element: SvgElement): bool =
+    element.props.display and element.props.opacity > 0
+  try:
+    # Under the content: one flat color, the same in both.
+    proc under(svg: Svg, first: int, shift: bool, boxes: var seq[Rect]): int {.raises: [PixieError].} =
+      ## The topmost element under the content covering the viewport with one
+      ## color (-1: none), the ones above it that show in the viewport into
+      ## `boxes` (moved, for `previous`).
+      for k in countdown(first - 1, 0):
+        let element = svg.elements[k]
+        if not element.visible:
+          continue
+        let bounds = element.paintBounds()
+        if not bounds.overlaps(window):
+          continue
+        if element.props.image.isNil and element.hidesWindow(window):
+          return k
+        boxes.addArea(if shift: bounds.moved else: bounds.inWindow)
+      -1
+    let
+      hb = under(next, b0, false, boxes)
+      ha = under(previous, a0, true, boxes)
+    if hb < 0 or ha < 0:
+      return
+    template color(element: SvgElement): Color =
+      (if element.props.fillSolid: element.props.fillColor else: parseHtmlColor(element.props.fill))
+    if b[hb].color != a[ha].color:
+      return
+    # Over the viewport (its scroll bar, an overlay): repainted where it is,
+    # and where its pixels moved to.
+    for k in b1 ..< b.len:
+      if b[k].visible:
+        let bounds = b[k].paintBounds()
+        if bounds.overlaps(window):
+          boxes.addArea(bounds.inWindow)
+    for k in a1 ..< a.len:
+      if a[k].visible:
+        let bounds = a[k].paintBounds()
+        if bounds.overlaps(window):
+          boxes.addArea(bounds.moved)
+    # Outside the viewport, as damageRects matches.
+    let changed = changedGradients(previous, next)
+    proc sameOutside(i, j: int): bool {.raises: [].} =
+      sameElement(previous, i, next, j) and not a[i].paintChanged(changed)
+    proc onlyA(i: int) {.raises: [PixieError].} =
+      if a[i].visible:
+        boxes.addArea(a[i].paintBounds())
+    proc onlyB(j: int) {.raises: [PixieError].} =
+      if b[j].visible:
+        boxes.addArea(b[j].paintBounds())
+    align(0, a0, 0, b0, sameOutside, onlyA, onlyB)
+    align(a1, a.len, b1, b.len, sameOutside, onlyA, onlyB)
+    # The content: moved, or repainted.
+    when defined(testing):
+      scrollLooksForTest = (0, a1 - a0 + b1 - b0)
+    proc sameMoved(i, j: int): bool {.raises: [].} =
+      when defined(testing):
+        inc scrollLooksForTest.calls
+      movedAs(a[i], b[j], d, clip, width, height)
+    proc goneA(i: int) {.raises: [PixieError].} =
+      if misses <= MaxMisses and a[i].visible:
+        let box = a[i].paintBounds().moved
+        if box.w > 0 and box.h > 0:
+          inc misses
+          boxes.addBox(box)
+    proc newB(j: int) {.raises: [PixieError].} =
+      if misses <= MaxMisses and b[j].visible:
+        let box = b[j].paintBounds().inWindow
+        if box.w > 0 and box.h > 0:
+          inc misses
+          boxes.addBox(box)
+    proc lost(): bool {.raises: [].} =
+      misses > MaxMisses # not a scroll: the rest of it is not looked at
+    align(a0, a1, b0, b1, sameMoved, goneA, newB, lost)
+  except:
+    return
+  # Not moved: the viewport whole, with what changed outside it.
+  var still = @[window]
+  for box in boxes:
+    still.addBox(box)
+  result.still = still.pixelBoxes(maxRects, width, height)
+  if misses > MaxMisses:
+    return
+  result.found = true
+  result.rects = boxes.pixelBoxes(maxRects, width, height)
+  # What scrolled in: a band at the edge the content moved away from.
+  if dy > 0: result.rects.add((x0, y0, x1 - x0, dy))
+  elif dy < 0: result.rects.add((x0, y1 + dy, x1 - x0, -dy))
+  if dx > 0: result.rects.add((x0, y0, dx, y1 - y0))
+  elif dx < 0: result.rects.add((x1 + dx, y0, -dx, y1 - y0))
 
 proc newImage*(svg: Svg): Image {.raises: [PixieError].} =
   ## Render SVG and return the image.

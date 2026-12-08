@@ -28,6 +28,8 @@ export default tseslint.config(
       "**/src/test/shared-spa/frame-secrets-mirror.test.ts",
       // Mounts the real frameLogic and framesModel, as above.
       "**/src/test/shared-spa/frame-form-after-broadcast.test.ts",
+      // Imports frameLogic's scene comparison: the same import graph.
+      "**/src/test/shared-spa/scene-save-compares-equal.test.ts",
       // Same exclusion, same reason: mounts the real framesModel, whose
       // import graph reaches the legacy workspace components.
       "**/src/test/shared-spa/cloud-scene-deploy.test.ts",
@@ -43,10 +45,10 @@ export default tseslint.config(
       // Same exclusion, same reason: mounts EmbeddedReleaseFlasher.
       "**/src/test/shared-spa/embedded-release-flasher.test.tsx",
       // The USB board classifier type-imports embeddedUsbLogsModel; the
-      // scene-execution corpus runner imports frameDeployUtils. Both are in
-      // the tsconfig exclude for the same strict-compiler reason.
+      // scene-Nim corpus runner imports utils/sceneApps. Both are in the
+      // tsconfig exclude for the same strict-compiler reason.
       "**/src/test/shared-spa/usb-board-identity.test.ts",
-      "**/src/test/shared-spa/scene-execution-fixtures.test.ts",
+      "**/src/test/shared-spa/scene-nim-fixtures.test.ts",
       // Same exclusion, same reason: imports utils/sceneApps.
       "**/src/test/shared-spa/app-list-category.test.ts",
       // Same exclusion, same reason: mounts embeddedUsbConnectLogic.
@@ -124,6 +126,7 @@ export default tseslint.config(
       "**/src/test/shared-spa/monaco-paths.test.ts",
       "**/src/test/shared-spa/app-node-logic.test.ts",
       "**/src/test/shared-spa/scene-json-logic.test.ts",
+      "**/src/test/shared-spa/scene-app-editor.test.ts",
       "**/src/test/shared-spa/select-options.test.ts",
       "**/src/test/shared-spa/select-missing-value.test.tsx",
       // The store error-code wording (2026-09 review §2), same reason.

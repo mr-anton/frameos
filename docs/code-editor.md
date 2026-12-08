@@ -14,7 +14,7 @@ nothing of a plane: `previewOnly`).
 | Piece | Where |
 |---|---|
 | The app (its words, its looks, where it is) | the sample's `scenes.json` (`apps.codeEditor`, an `app.tsx`) |
-| What a JS app may ask: `frameos.code(op, arg)` | `frameos/src/frameos/scene_code_hooks.nim`, bridged in `js_runtime/app_runtime.nim` (`jsCode`), declared in `frontend/src/utils/appTypeDeclarations.ts` |
+| What a JS app may ask: `frameos.code(op, arg)` | `frameos/src/frameos/scene_code_hooks.nim`, bridged in `js_runtime/app_runtime.nim` (`jsCode`), described in `docs/frameos-api.json` |
 | The host on a Pi | `frameos/src/frameos/scene_code_linux.nim` (a worker thread) |
 | The host on an ESP32 | `embedded/esp32/main/fos_code.c`, through `frameos/src/embedded/embedded_runtime.nim` |
 | The host in the browser preview (reads only) | `frameos/src/frameos/scene_code_preview.nim`, through `frameos/src/wasm/wasm_main.nim` |
@@ -209,7 +209,8 @@ default). Then the list is sent as "Install & activate" sends it, showing the
 scene unless `show: false`. Refused:
 
 - a scene that is not an object with a string `id` (`invalid_scene`), an id of
-  a built-in scene (`system/…`), a compiled scene (`scene_requires_compilation`),
+  a built-in scene (`system/…`), a scene stamped compiled by a runtime before
+  2026.12.0 that reached the plane unretired (`scene_requires_compilation`),
   a layout the layout rule refuses (`invalid_layout`, `scene_layout_problem`)
   or a scene with an app whose config.json is not strict JSON
   (`invalid_app_config`: the file is what the app asks for, read one way by

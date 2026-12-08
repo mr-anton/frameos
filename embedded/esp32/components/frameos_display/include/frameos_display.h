@@ -34,6 +34,9 @@ typedef struct {
     const char *panel;  /* e.g. "EPD_7in5_V2", "none" */
     const char *hardware_preset; /* e.g. "waveshare_esp32_s3_photopainter" */
     int8_t rst, dc, cs, cs2, busy, sck, mosi, pwr;
+    /* A panel whose size is the frame's (USB_DISK): its picture's, upright;
+     * 0 the panel table's. */
+    int16_t picture_width, picture_height;
 } fos_display_config_t;
 
 /* Select panel + pins. Does not touch hardware yet. A panel whose controller
@@ -65,6 +68,20 @@ int fos_display_bus(void);
 /* True when the display refreshes on its own (an LCD scanned from a frame
  * buffer): a blit shows at once and costs no e-paper wait. */
 bool fos_display_is_lcd(void);
+/* True when a picture shows as soon as it is written, with no waveform to
+ * wait for: every LCD, the RGB and QSPI ones above and the 1-bit reflective
+ * LCD on the EPD SPI module (the Waveshare ESP32-S3-RLCD-4.2's ST7305,
+ * rlcd_st7305.h), whose buffers are not an LCD's. Its controller also forgets
+ * the picture at a reset. The pacing asks this (frameos/panel_shape.nim
+ * `boardPanelFast`, `app.frame.fast`); the frame buffers ask is_lcd. */
+bool fos_display_fast(void);
+/* True for a panel that is paper whatever its format: a USB disk's display
+ * (USB_DISK), drawn in RGB565 and shown on e-paper (frameos/panel_shape.nim
+ * `boardPanelPaper`, `app.frame.paper`). */
+bool fos_display_paper(void);
+/* True for the USB disk (usb_disk_panel.h): the chip's USB port is a stick
+ * for a display, its buffer the scene canvas at every rotation. */
+bool fos_display_usb_disk(void);
 /* Only the circle inside the panel's square shows and takes touches (the
  * Waveshare 1.75" AMOLED): the runtime keeps what it draws by itself inside
  * it (frameos/panel_shape.nim `boardPanelRound`). */

@@ -101,13 +101,14 @@ import {
 } from './frameDeployUtils'
 import { getDeployPlanErrorMessage, getResponseDetail } from './frameDeployErrors'
 import { urls } from '../../urls'
-import { normalizeFrameCompilationMode } from '../../utils/frameBuildOptions'
 import { frameHasActivityLog } from '../../decorators/frame'
-import { frameRunsScenesInterpreted, normalizeSceneExecution, sceneExecutionForFrame } from '../../utils/sceneExecution'
 import { normalizeCustomEvent } from '../../utils/frameEvents'
 import { normalizeFieldOptions } from '../../utils/selectOptions'
 import { assetsPathError } from '../../utils/assetsPath'
 import { frameFormSceneErrors } from './frameFormSceneErrors'
+import { typedSceneForSave } from '../../utils/typedSceneForSave'
+import { sceneNodes } from '../../utils/sceneApp'
+import { sceneIntoEditor, sceneOutOfEditor } from '../../utils/sceneAppConvert'
 import { savedScenesWithPushed } from '../../utils/scenePush'
 import {
   cloneSplitScreenSceneLayout,
@@ -514,6 +515,12 @@ const FRAME_KEY_INTRODUCED_FRAMEOS_VERSION: Partial<Record<keyof FrameType, stri
   touch_beep: '2026.11.6',
   click_sounds: '2026.11.15',
   auto_rotate: '2026.11.17',
+  usb_folder: '2026.12.2',
+  usb_file: '2026.12.2',
+  usb_replug_ms: '2026.12.2',
+  usb_inks: '2026.12.2',
+  usb_width: '2026.12.2',
+  usb_height: '2026.12.2',
   cpu_mode: '2026.11.7',
   render_mode: '2026.11.7',
   awake_after_input_seconds: '2026.11.6',
@@ -627,6 +634,12 @@ const FRAME_KEY_LABELS: Partial<Record<keyof FrameType, string>> = {
   touch_beep: 'Touch beep',
   click_sounds: 'Tap and click sounds',
   auto_rotate: 'Auto-rotate',
+  usb_folder: 'Folder on the stick',
+  usb_file: 'File name on the stick',
+  usb_replug_ms: 'Unplug between pictures',
+  usb_inks: 'Display colors',
+  usb_width: 'Picture width',
+  usb_height: 'Picture height',
   cpu_mode: 'Processor speed',
   render_mode: 'Render scenes',
   mic_clk_pin: 'Microphone clock GPIO',
@@ -846,10 +859,16 @@ export function normalizeSceneForComparison(
   if (!scene) {
     return scene
   }
-  return {
-    ...scene,
-    apps: normalizeSceneApps(scene.apps),
-  }
+  // Compared as saved (normalizeFrameForSubmit): values typed, the editor's
+  // "5" being the saved 5 (sceneValues.ts), and a scene that is one app as
+  // written (sceneAppConvert.ts), so the three nodes the editor holds for a
+  // stored one-app scene are that scene.
+  return sceneOutOfEditor(
+    typedSceneForSave({
+      ...scene,
+      apps: normalizeSceneApps(scene.apps),
+    })
+  )
 }
 
 export function sceneEqualForComparison(
@@ -859,49 +878,23 @@ export function sceneEqualForComparison(
   return equal(normalizeSceneForComparison(first), normalizeSceneForComparison(second))
 }
 
-function sceneChangeDetails(
-  currentScenes: FrameScene[],
-  deployedScenes: FrameScene[],
-  frameMode: FrameType['mode']
-): ChangeDetail[] {
+function sceneChangeDetails(currentScenes: FrameScene[], deployedScenes: FrameScene[]): ChangeDetail[] {
+  // Every scene is interpreted (compiled scenes were removed in FrameOS
+  // 2026.12.0), so no scene change needs a full deploy.
   const details: ChangeDetail[] = []
 
   for (const scene of currentScenes) {
     const deployed = deployedScenes.find((s) => s.id === scene.id)
-    const mode = sceneExecutionForFrame(scene, frameMode)
-    const deployedMode = sceneExecutionForFrame(deployed, frameMode)
-
     if (!deployed) {
-      details.push({
-        label: `${mode === 'interpreted' ? 'Scene' : 'Compiled scene'} added: ${scene.name || scene.id}`,
-        requiresFullDeploy: mode !== 'interpreted',
-      })
-      continue
-    }
-
-    if (mode !== deployedMode) {
-      details.push({
-        label: `Scene mode changed: ${scene.name || scene.id} (${deployedMode} → ${mode})`,
-        requiresFullDeploy: mode !== 'interpreted' || deployedMode !== 'interpreted',
-      })
-      continue
-    }
-
-    if (!sceneEqualForComparison(scene, deployed)) {
-      details.push({
-        label: `Scene updated: ${scene.name || scene.id}`,
-        requiresFullDeploy: mode !== 'interpreted',
-      })
+      details.push({ label: `Scene added: ${scene.name || scene.id}`, requiresFullDeploy: false })
+    } else if (!sceneEqualForComparison(scene, deployed)) {
+      details.push({ label: `Scene updated: ${scene.name || scene.id}`, requiresFullDeploy: false })
     }
   }
 
   for (const scene of deployedScenes) {
     if (!currentScenes.find((s) => s.id === scene.id)) {
-      const mode = sceneExecutionForFrame(scene, frameMode)
-      details.push({
-        label: `Scene removed: ${scene.name || scene.id}`,
-        requiresFullDeploy: mode !== 'interpreted',
-      })
+      details.push({ label: `Scene removed: ${scene.name || scene.id}`, requiresFullDeploy: false })
     }
   }
 
@@ -1058,7 +1051,7 @@ function computeChangeDetails(
     }
   }
 
-  const sceneDetails = sceneChangeDetails(next?.scenes ?? [], previous?.scenes ?? [], mode)
+  const sceneDetails = sceneChangeDetails(next?.scenes ?? [], previous?.scenes ?? [])
 
   if (includeFrameosVersion && frameosVersionRequiresDeploy(previousFrameosVersion)) {
     details.push({
@@ -1162,33 +1155,21 @@ function sortDeployChangeDetails(changes: ChangeDetail[]): ChangeDetail[] {
 
 function normalizeRpiosForComparison(value: unknown): Record<string, unknown> {
   const source = value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
-  const { platform: _platform, compilationMode, crossCompilation: _crossCompilation, ...rest } = source
-
-  return {
-    ...rest,
-    compilationMode: normalizeFrameCompilationMode(compilationMode),
-  }
+  // compilationMode went with compiled scenes (FrameOS 2026.12.0); a row
+  // saved before may still carry it, and it is no edit of anyone's.
+  const { platform: _platform, compilationMode: _compilationMode, crossCompilation: _crossCompilation, ...rest } = source
+  return rest
 }
 
 /**
- * `sanitizeFrame` seeds the form with `buildroot.compilationMode: ''` even
- * when the row has no such key, exactly as it does for `rpios` — but only
- * `rpios` had a normalizer to undo it, so a buildroot row without the key
- * read as an unsaved edit forever. On an ADOPTED card that was invisible and
- * maddening: `buildroot` is in SHELL_LESS_BACKEND_ONLY_KEYS, so
- * computeChangeDetails hides it while `unsavedChanges` still counted it —
- * the deploy button lit up and the drawer listed nothing (2026-09-13 bench,
- * frame 14). Adoption writes `buildroot` as `{adopted: true, …}` with no
- * compilationMode, which is why only adopted cards showed it.
+ * A buildroot row saved before FrameOS 2026.12.0 may still carry the retired
+ * `compilationMode`; it is no edit of anyone's. (Adopted cards once showed a
+ * phantom pending change from it: 2026-09-13 bench, frame 14.)
  */
 function normalizeBuildrootForComparison(value: unknown): Record<string, unknown> {
   const source = value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
-  const { compilationMode, ...rest } = source
-
-  return {
-    ...rest,
-    compilationMode: normalizeFrameCompilationMode(compilationMode),
-  }
+  const { compilationMode: _compilationMode, ...rest } = source
+  return rest
 }
 
 /**
@@ -1298,6 +1279,12 @@ function normalizeFrameKeyValueForComparison(key: keyof FrameType, value: unknow
 
   if (key === 'flip') {
     return value || ''
+  }
+
+  // A save types a scene's values, so what was saved compares equal to the
+  // form it came from.
+  if (key === 'scenes' && Array.isArray(value)) {
+    return value.map((scene) => normalizeSceneForComparison(scene as Partial<FrameScene>))
   }
 
   if (key !== 'https_proxy' || !value || typeof value !== 'object') {
@@ -1676,7 +1663,7 @@ function getScenesWithoutParents(scenes: FrameScene[]): FrameScene[] {
 
   const linkedSceneIds = new Set<string>()
   for (const scene of scenes) {
-    for (const node of scene.nodes) {
+    for (const node of sceneNodes(scene)) {
       if (node.type === 'scene') {
         const linkedSceneId = (node.data as SceneNodeData)?.keyword
         if (linkedSceneId) {
@@ -1790,20 +1777,13 @@ function sanitizeFrame(frame: Partial<FrameType>): Partial<FrameType> {
   const frameAdminAuthPass = frame.frame_admin_auth?.pass ?? ''
   const mountpoints = normalizeMountpointsForComparison(frame.mountpoints) as FrameType['mountpoints']
   const assetsPath = frame.mode === 'buildroot' ? '/srv/assets' : frame.assets_path
-  const buildroot =
-    frame.mode === 'buildroot'
-      ? {
-          ...(frame.buildroot ?? {}),
-          compilationMode: frame.buildroot?.compilationMode ?? '',
-        }
-      : frame.buildroot
+  const buildroot = frame.buildroot
   const rpios = frame.rpios
     ? (() => {
-        const { crossCompilation: _crossCompilation, ...rpiosConfig } = frame.rpios
-        return {
-          ...rpiosConfig,
-          compilationMode: frame.rpios.compilationMode ?? '',
-        }
+        const { crossCompilation: _crossCompilation, ...rpiosConfig } = frame.rpios as Record<string, unknown>
+        // compilationMode went with compiled scenes (FrameOS 2026.12.0).
+        const { compilationMode: _compilationMode, ...rest } = rpiosConfig
+        return rest as FrameType['rpios']
       })()
     : frame.rpios
 
@@ -1828,7 +1808,10 @@ function normalizeFrameForSubmit(frame: Partial<FrameType>): Partial<FrameType> 
   const normalizedFrame = {
     ...frame,
     timezone_updater: compactTimezoneUpdaterForSubmit(frame.timezone_updater),
-    scenes: frame.scenes?.map((scene) => sanitizeScene(scene, frame)),
+    // Values typed (sceneValues.ts): a number as a number, a boolean as a
+    // boolean. A scene that is one app is saved as written, `app` and no
+    // nodes (docs/scene-apps.md "In the editor").
+    scenes: frame.scenes?.map((scene) => sceneOutOfEditor(typedSceneForSave(sanitizeScene(scene, frame)))),
   }
   for (const key of NUMERIC_FRAME_KEYS) {
     if (key in normalizedFrame && normalizedFrame[key] !== undefined) {
@@ -1838,7 +1821,10 @@ function normalizeFrameForSubmit(frame: Partial<FrameType>): Partial<FrameType> 
   return normalizedFrame.mode === 'buildroot' ? { ...normalizedFrame, assets_path: '/srv/assets' } : normalizedFrame
 }
 
-function getCurrentFrameForm(frame: FrameType | null | undefined, frameForm: Partial<FrameType>): Partial<FrameType> {
+export function getCurrentFrameForm(
+  frame: FrameType | null | undefined,
+  frameForm: Partial<FrameType>
+): Partial<FrameType> {
   return Object.keys(frameForm ?? {}).length > 0 ? frameForm : frame ? sanitizeFrame(frame) : frameForm
 }
 
@@ -2242,12 +2228,15 @@ function trimFieldName<T extends { name?: string }>(field: T): T {
 /** The Cmd+S window listener of each mounted frameLogic, by logic path — see afterMount. */
 const saveKeydownHandlers = new Map<string, (event: KeyboardEvent) => void>()
 
-export function sanitizeScene(scene: Partial<FrameScene>, frame: Partial<FrameType>): FrameScene {
+export function sanitizeScene(original: Partial<FrameScene>, _frame: Partial<FrameType>): FrameScene {
+  // A scene that is one app (docs/scene-apps.md) is edited with the three
+  // nodes it stands for, its `app` kept; a save writes it as one app again
+  // while they are still its app's (normalizeFrameForSubmit, sceneAppConvert.ts).
+  const scene = sceneIntoEditor(original)
   // AI-generated scenes used to carry the user's prompt here. It was never
   // needed to run the scene and could hold more than the user meant to share
   // in an exported scenes.json, so it is dropped on load and gone on save.
   const { prompt: _droppedPrompt, ...settings } = (scene.settings ?? {}) as FrameSceneSettings & { prompt?: unknown }
-  const frameRunsInterpreted = frameRunsScenesInterpreted(frame.mode)
   const normalizedRawNodes = (scene.nodes ?? []).map((node) => normalizeNode(node as DiagramNode))
   const sanitizedNodes = sanitizeNodes(normalizedRawNodes)
   const normalizedNodes = sanitizedNodes.map((node) =>
@@ -2292,9 +2281,9 @@ export function sanitizeScene(scene: Partial<FrameScene>, frame: Partial<FrameTy
     }),
     settings: {
       ...settings,
-      // Always materialized: templates, imports and chat scenes arrive
-      // without it, and "absent" used to be read as compiled downstream.
-      execution: frameRunsInterpreted ? ('interpreted' as const) : normalizeSceneExecution(scene),
+      // Always written: older runtimes read it, and an old 'compiled' stamp
+      // means nothing since compiled scenes were removed in FrameOS 2026.12.0.
+      execution: 'interpreted' as const,
       refreshInterval: settings.refreshInterval || DEFAULT_REFRESH_INTERVAL_SECONDS,
       backgroundColor: cleanBackgroundColor(settings.backgroundColor || '#000000'),
     },
@@ -3486,7 +3475,7 @@ export const frameLogic = kea<frameLogicType>([
         mode: FrameType['mode'],
         isFrameAdminMode: boolean
       ): boolean => {
-        // Cloud pushes are interpreted-only — nothing is ever compiled.
+        // Cloud pushes never need a full deploy.
         if (isFrameAdminMode || frame?.archived || isCloudManagedFrame(frame)) {
           return false
         }

@@ -39,7 +39,7 @@ from app.utils.upload_limits import (
     read_zip_member_limited,
     reject_oversized_content_length,
 )
-from app.utils.scene_execution import normalize_scenes_execution
+from app.utils.scene_execution import retire_compiled_scenes
 from app.utils.app_config import bad_app_configs_message
 from app.utils.scene_layouts import bad_layouts_message
 from app.utils.versions import current_frameos_version
@@ -74,6 +74,23 @@ def frameos_zip_url_from_html(content: bytes, page_url: str) -> str | None:
     if not zip_url:
         return None
     return urllib.parse.urljoin(page_url, zip_url)
+
+
+_STORE_ZIP_PATH = re.compile(r"^/api/store/scenes/[^/]+/download$")
+
+
+def store_zip_url_as_written(url: str) -> str:
+    """A scene store's zip download URL, asking for a scene that is one app
+    as it is written (`app=1`, docs/scene-apps.md): this backend reads the
+    form, and the store hands anyone who does not ask the graph it stands
+    for. Any other URL comes back as it is."""
+    parts = urllib.parse.urlsplit(url)
+    if not _STORE_ZIP_PATH.match(parts.path):
+        return url
+    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    if any(key == "app" for key, _ in query):
+        return url
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode([*query, ("app", "1")])))
 
 
 def strip_scene_prompts(scenes):
@@ -274,6 +291,7 @@ async def create_template(
         # token attached so private cloud scenes install.
         from app.utils.cloud_backup import cloud_headers_for_url
 
+        url = store_zip_url_as_written(url)
         await assert_url_target_allowed(url, what="Template URL")
         fetching = url
         try:
@@ -291,6 +309,7 @@ async def create_template(
                             status_code=422,
                             detail="URL is neither a template .zip nor a page with a frameos:zip meta tag",
                         )
+                    zip_url = store_zip_url_as_written(zip_url)
                     # The page chose this URL, not the user: same guard again.
                     await assert_url_target_allowed(zip_url, what="Template zip URL")
                     fetching = zip_url
@@ -398,7 +417,7 @@ async def create_template(
             raise HTTPException(status_code=400, detail=bad_app_configs)
         migrate_legacy_apps_in_scenes(create_req.scenes)
         retire_apps_in_scenes(create_req.scenes)
-        normalize_scenes_execution(create_req.scenes)
+        retire_compiled_scenes(create_req.scenes)
 
     new_template = Template(
         project_id=project_id,
@@ -491,7 +510,7 @@ async def update_template(template_id: str, data: UpdateTemplateRequest, db: Ses
         scenes = data.scenes
         migrate_legacy_apps_in_scenes(scenes)
         retire_apps_in_scenes(scenes)
-        normalize_scenes_execution(scenes)
+        retire_compiled_scenes(scenes)
     if data.isLayout is not None:
         scenes = with_main_scene_layout(scenes, data.isLayout)
     if data.scenes is not None or data.isLayout is not None:

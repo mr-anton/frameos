@@ -53,6 +53,10 @@ main/                     boot orchestration + platform modules
                           strtod, tzset's TZ formats by an integer scanner that reads as newlib's,
                           so no newlib scanf engine is linked (host-tested)
   fos_settings.c          backend/cloud settings pull (TLS pair, admin login, service keys, schedule)
+  fos_settings_table.c    every scalar setting as one row (settings-store.json, generated into
+                          fos_settings_store_gen.h with the contract's ranges): defaults, NVS, the
+                          console's `set`, both planes' pushes, the change log line, the hello's
+                          report, walked by one loop each (host-tested)
   fos_scenes.c            /state scene store: a whole set as changes, combined payload, per-scene split, OOM-restart mark, wipe
   fos_slot_cache.c        the scene files read last, kept in PSRAM so a switch skips the SPIFFS lookup (host-tested)
   fos_scene_state.c       scene state across deep sleep: one JSON file per scene under /state (host-tested)
@@ -125,7 +129,7 @@ link_order.txt            the order FrameOS's objects stand in inside the S3 ima
 main/tests/               host tests for the IDF-free modules (plain `cc`, no IDF; each file's
                           header carries its command line). The netguard, local network access code
                           (test_esp32_lan_access.py: fos_lan_access + fos_panel_draw), SD probe, board,
-                          power, wake, battery-filter, version, Wi-Fi network order, OTA download, LCD splash and loading mark,
+                          power, wake, panic note, battery-filter, version, Wi-Fi network order, OTA download, LCD splash and loading mark,
                           slot cache, refresh queue, TLS session table (test_esp32_tls_sessions.py), login
                           throttle (test_esp32_http_gate.py), certificate dates (test_esp32_tls_dates.py)
                           (lcd_loading.c) and scene-event (contract table +
@@ -160,11 +164,12 @@ Dockerfile's `esp32-s31-ci` stage, pinned by digest;
 and the S3 and C3 keep theirs; `ci_build_image.sh` refuses an older IDF for
 the S31.
 
-The registry components (`main/idf_component.yml`) are pinned by two locks:
-`dependencies.lock` (what the S3 solves on 5.5.4) and
-`dependencies.lock.esp32s31` (what the S31 solves on 6.1.1, its extras
-`espressif/esp_tinyusb` and `espressif/cjson` included; `CMakeLists.txt`
-names it). A change to the manifest refreshes both, each from a configure of
+The registry components (`main/idf_component.yml`, and
+`components/frameos_display/idf_component.yml`'s TinyUSB for the S3's USB
+disk) are pinned by two locks: `dependencies.lock` (what the S3 solves on
+5.5.4, `espressif/tinyusb` its own) and `dependencies.lock.esp32s31` (what
+the S31 solves on 6.1.1, its extras `espressif/esp_tinyusb` and
+`espressif/cjson` included; `CMakeLists.txt` names it). A change to the manifest refreshes both, each from a configure of
 its own target in its own toolchain image: a lock whose manifest hash is
 stale is solved again at every build, from whatever the registry serves that
 day (`test_esp32_component_lock.py` holds the two to one manifest).
@@ -404,7 +409,7 @@ for the two Spectra boards most of the bench work runs on:
   so a driver that detached the PHY without claiming the pads lost them again
   — the Sunton's GT911 answered its first read and every read after the
   console came up timed out (`i2c.master: I2C software timeout`, 2026-11-22).
-| `seeed_reterminal_sticky` | S3 | EPD_3in97 3.97" four-grey | reTerminal Sticky, 32MB flash, 8MB PSRAM (renders on-device); panel power GPIO47; keys AI (GPIO4), UP (5), DOWN (6): UP/DOWN held walk the scenes, AI held talks; 4 kHz buzzer GPIO48; PDM mic 19/20/38; GT911 touch panel (`touch_pins`); I2C 1/0 with the PCF8563 clock, SHT40, LSM6DS3TR-C IMU and the BQ27220 fuel gauge (no battery divider); BQ25616 charger enabled through GPIO39 (low); TF socket on the panel bus (CS8, MISO12, power 10, detect 11); deep-sleeps on battery |
+| `seeed_reterminal_sticky` | S3 | EPD_3in97 3.97" four-grey (asks the glass: SSD1677, or SSD2677 on the boards from November 2026, `EPD_3in97_SSD2677`; `set panel` names one) | reTerminal Sticky, 32MB flash, 8MB PSRAM (renders on-device); panel power GPIO47; keys AI (GPIO4), UP (5), DOWN (6): UP/DOWN held walk the scenes, AI held talks; 4 kHz buzzer GPIO48; PDM mic 19/20/38; GT911 touch panel (`touch_pins`); I2C 1/0 with the PCF8563 clock, SHT40, LSM6DS3TR-C IMU and the BQ27220 fuel gauge (no battery divider); BQ25616 charger enabled through GPIO39 (low); TF socket on the panel bus (CS8, MISO12, power 10, detect 11); deep-sleeps on battery |
 | `seeed_reterminal_e1001` | S3 | EPD_7in5_V2 7.5" mono | reTerminal E1001, 32MB flash; battery GPIO1 ÷2, switch GPIO21; TF socket on the panel bus (MISO8, CS14, detect 15, power 16); green LED GPIO6 (lit low); I2C 19/20 (PCF8563 clock, SHT40) + 39/40 (SY6974B charger); PDM mic 42/41/38 |
 | `seeed_reterminal_e1002` | S3 | EPD_7in3e 7.3" Spectra | reTerminal E1002, 32MB flash; the same peripherals as the E1001 |
 | `seeed_reterminal_e1003` | S3 | EPD_10in3 10.3" sixteen greys (IT8951, E1003 tuning) | reTerminal E1003, 32MB flash, 8MB PSRAM — renders on-device on an 8-bit luma canvas (2.5 MiB); the IT8951 answers on MISO GPIO8 (`dc` slot), panel power GPIO11 (`pwr`), controller power GPIO21 (`cs2`); battery GPIO1 ÷2, switch GPIO40; TF socket on the panel bus (power 39); green LED GPIO16 (lit low); I2C 19/20 with the clock, the SHT40, the charger and the GT911 touch panel (INT 2, reset 48); PDM mic 42/41/38; deep-sleeps on battery, and a touch on the glass or a key wakes it (its GT911 kept up through the sleep with VDD_SPI, "Wake on touch") |
@@ -423,6 +428,7 @@ for the two Spectra boards most of the bench work runs on:
 | `elecrow_crowpanel_advance_2in8` | S3 | LCD_ST7789_320x240 2.8" IPS LCD (SPI, 16-bit colour) | Elecrow CrowPanel Advance 2.8" (hardware V1.2), ESP32-S3-WROOM-1-N16R8, 16MB flash, 8MB PSRAM (renders on-device, the generic image); the ST7789 keeps its own picture and is sent only what changed, on one SPI lane at 80 MHz through the watch's driver (`lcd_qspi_amoled.c`: CS40, SCLK42, MOSI39, D/C41, no reset line, so a software reset; MADCTL 0xA0 for its landscape, inverted colours); the backlight on GPIO38 through a transistor, dimmable (`set brightness`, `dim_after`); the FocalTech FT6336U at 0x38 on SDA15/SCL16 (INT 47, reset 48) reports the glass in portrait, so its axes are swapped and x mirrored (`FOS_BOARD_TOUCH_ACROSS`); the LMD3526 PDM microphone on clock 9 / data 10 through an SGM3799 switch that GPIO45 high turns from the wireless header to it (`micPwrPin`); the passive buzzer on GPIO8 (4 kHz); the TF slot on CS7/SCK5/MISO4/MOSI6; BOOT GPIO0 (pressed: the screen off and on; twice: the scene switcher; held: voice chat); the edges swipe. No clock chip and no coprocessor on this size (its STC8G only lights the charge LEDs); the cell has no divider to an ADC. Not driven: the NS4168 I2S speaker amplifier (GPIO11-13, mute GPIO21) and the wireless module header. |
 | `espressif_esp_mosaico` | S31 | AMOLED_CO5300_480x480 2.16" square AMOLED (QSPI, 16-bit color) | Espressif ESP-Mosaico V1.2, ESP32-S31NRV32, 16MB flash, 32MB PSRAM (renders on-device, its own image, `esp32-s31-generic`); the CO5300 of the AMOLED 1.75's driver with a board row of its own (`lcd_qspi_amoled.c`: CS50, SCLK42, D0-D3 36/51/35/9, reset 44); the board's 3.3 V switch (GPIO60 low) and the power chip's line (GPIO57) are the firmware's (`fos_board_rails`); keys AI (GPIO7: pressed the Action, held it talks) and BOOT (GPIO61: pressed the screen off or on, held the scene switcher), POWER the SAM8108 power chip's; the edges swipe; CST9220 touch (0x5a, INT 6, no reset line), the ES8311 codec (0x19; `codec_pins` mclk=54,bclk=37,ws=49,din=40,dout=52,pa=45: its DAC the speaker, its own ADC the one microphone), the BMI270 accelerometer (0x69) and the BQ27220 gauge on SDA56/SCL3; USB-C is the USB OTG port (see the ESP32-S31 above). On hardware: the flash, the console, the panel, Wi-Fi, taps, the keys, the gauge, the BMI270 (+1 g on its z lying face up) and the codec (`beep` heard through `mic`); the accelerometer's x and y map is Espressif's (`fos_imu.c`), not yet tilted on the bench |
 | `waveshare_esp32_s3_touch_amoled_1_75` | S3 | AMOLED_CO5300_466x466 1.75" round AMOLED (QSPI, 16-bit colour) | Waveshare ESP32-S3-Touch-AMOLED-1.75 and its -B (the same board in a case), ESP32-S3R8, 16MB flash, 8MB PSRAM (renders on-device, the generic image); the CO5300 keeps its own picture and is sent only the rectangle that changed (`lcd_qspi_amoled.c`: CS12, SCLK38, D0-D3 GPIO4-7, reset 39), so a flash write never tears it and there is no "Updating" screen; only the circle is glass (`fos_display_round`: the switcher, the settings, the keyboard, the edge swipes and the loading mark keep inside it, and with no frame page on a round panel it sets up through the hotspot like an e-paper board); BOOT GPIO0 (held: voice chat) and PWR on the TCA9554 expander's P4 (`fos_board_expander_keys`, no setting names it; pressed: the screen off or on, twice: the scene switcher); the edges swipe; CST9217 touch (0x5a, INT 11, reset 40, read on its interrupt alone), the ES8311 speaker and ES7210 microphones (MCLK42, BCLK9, WS45, DIN10, DOUT8, PA46), the AXP2101 gauge, the PCF85063 clock and the QMI8658 accelerometer (`imu`) all on SDA15/SCL14; TF slot in SPI mode (CS41/SCK2/MISO3/MOSI1) |
+| `waveshare_esp32_s3_rlcd_4_2` | S3 | RLCD_ST7305_400x300 4.2" reflective LCD, black/white | Waveshare ESP32-S3-RLCD-4.2, ESP32-S3-WROOM-1-N16R8, 16MB flash, 8MB PSRAM (renders on-device, the generic image); the ST7305 on the EPD SPI module (`rlcd_st7305.c`: SCK11, MOSI12, CS40, D/C5, reset 41, its TE line GPIO6 in the busy slot, not read), no backlight, drawn as a 1-bit panel that is fast (an LCD: `fos_display_fast`, `app.frame.fast`, a scene under a second animates) and paper by its look: every picture is written whole (15 KB) with no waveform to wait for, and the controller forgets it at a reset, so no picture hash is kept over a reboot; BOOT GPIO0 (held: voice) and KEY GPIO18 (Next, held: the scenes walk), the two together Back; ES8311 speaker and ES7210 microphones on I2S (MCLK16, BCLK9, WS45, DIN10, DOUT8, amplifier GPIO46); I2C 13/14 with the PCF85063 clock (its SHTC3 is not read); TF slot as a 1-bit SD bus (CLK38, CMD21, D0 39); 18650 battery on GPIO4 ÷3. Unverified on hardware |
 | `elecrow_crowpanel_watch_2in01` | S3 | LCD_GC9309_240x296 2.01" IPS LCD (SPI, 16-bit colour) | Elecrow CrowPanel 2.01" watch, ESP32-S3R8, 16MB flash, 8MB PSRAM (renders on-device, the generic image); the GC9309 keeps its own picture and is sent only the rectangle that changed, on one SPI lane at 80 MHz (`lcd_qspi_amoled.c`, the AMOLED's driver: CS9, SCLK7, MOSI8, D/C10, reset 6, backlight 13); the board's rails GPIO47 high and GPIO40 low (`fos_board_rails`); BOOT GPIO0 (pressed: the screen off or on, twice: the scene switcher) and the crown: pressed OK (GPIO18, held: voice chat), turned NEXT / PREV presses (GPIO19 leads for NEXT, GPIO20, `fos_board_encoder_pins`); the power key is HOME and opens the scene switcher (its STC8G1K08 power chip flips GPIO14 while the key is down, `fos_board_toggle_key`: a flip after 400 ms of quiet is one press); the edges swipe; AXS5106L touch (0x63, FocalTech's registers, INT 2, reset 5) and the PCF8563 clock on SDA4/SCL3; LMD3526 PDM microphone (clock 12, data 11); the vibration motor (GPIO45) plays the buzzer's notes, the I2S speaker is not driven; LED GPIO16 (lit high); battery GPIO1 behind 100k / 137k |
 | `elecrow_crowpanel_rotary_1in46` | S3 | LCD_ST77961_360x360 1.46" round IPS LCD (SPI, 16-bit colour) | Elecrow CrowPanel 1.46" rotary, ESP32-S3R8, 16MB flash, 8MB PSRAM (renders on-device, the generic image); the ST77961 keeps its own picture and is sent only the rectangle that changed, on one SPI lane at 80 MHz (`lcd_qspi_amoled.c`, the watch's driver: CS9, SCLK10, MOSI11, D/C3, reset 14, backlight 46); only the circle is glass (`fos_display_round`); the LCD's supply GPIO1 high (`fos_board_rails`); BOOT GPIO0 (pressed: the screen off or on, twice: the scene switcher) and the knob: pressed OK (GPIO41), turned NEXT / PREV presses (Elecrow's B GPIO42 leads for NEXT, A GPIO45, `fos_board_encoder_pins`). The press is the whole glass pushed down on the knob, so a press is also a tap wherever the finger lands: a scene sees both, and to press OK without tapping anything, push on a spot with nothing to tap; the edges swipe; CST816T touch (0x15 on its own SDA6/SCL7, INT 5, reset 13; told to stay awake and pull INT for every report); power LED GPIO40 (lit low). Not driven: the eight-LED ring (GPIO48, supply GPIO17); not read: the cell (its divider is on GPIO18, an ADC2 pin) |
 
@@ -1260,6 +1266,27 @@ sample carries `wakeCause` (`timer` / `button` / `power_on` / `restart` /
 what actually woke the frame. The pure pin arithmetic is `fos_wake.c`, host
 tested by `main/tests/test_fos_wake.c`; a button's debounce and press kinds
 are `fos_button_timing.c`, host tested by `main/tests/test_button_timing.c`.
+
+**Where a panic stopped (2026-12-04).** After a panic or a watchdog reset the
+wake line says where the chip stopped:
+
+    {"event":"wake","source":"esp32","cause":"panic","reason":"Load access fault",
+     "task":"render","pc":"0x4018a824","trace":"0x4018d87e 0x4018d62e ..."}
+
+ESP-IDF's handler prints the crash on the chip's own consoles, UART0 and
+USB-Serial-JTAG, and a board whose console is TinyUSB's CDC on the OTG port
+(the ESP-Mosaico: its USB-C is that port alone) never shows it, because the
+tasks and interrupts behind that console are the first thing a panic stops;
+a frame in the field has nobody at a console anyway. So the handler is
+wrapped (`-Wl,--wrap=esp_panic_handler`, `fos_panic_note.c`): before IDF's
+own, it notes the reason, the task, the PC and up to eight more addresses in
+RTC memory that a software reset keeps, and the next boot's wake line reads
+and clears the note. `trace` is the backtrace on Xtensa; on RISC-V, which
+keeps no frame pointers, the return address and the words on the stack
+that point into the code in flash, most of them return addresses:
+`addr2line -pfiaC -e frameos_esp32.elf <pc> <trace...>` (the toolchain's,
+`riscv32-esp-elf-` or `xtensa-esp32s3-elf-`) sorts them out. The fields
+are written by `fos_panic_note_fields` (pure, `main/tests/test_fos_panic_note.c`).
 
 **Wake on touch.** A touch panel's interrupt line is armed beside the keys
 (`ext0` on its RTC IO, `fos_touch_arm_wake`), on the level that leaves the
@@ -2156,8 +2183,10 @@ and 2.3 MB now, and a reTerminal E1002 17 scenes and 680 KB on its 1 MB
 
 What is **held in memory** is still bounded, at 512 KB
 (`SCENES_HELD_MAX_BYTES`): a whole payload a producer hands over in one
-block (a USB or HTTP upload, one cloud message: the per-scene routes below
-and `scenes_patch` take a bigger set a scene at a time) and a backend's
+block (an HTTP upload, a USB one up to that size, one cloud message: the
+per-scene routes below and `scenes_patch` take a bigger set a scene at a
+time, and a USB set past it is inflated into the store, "A set over USB")
+and a backend's
 answer read into blocks. **A backend's answer over that, or one there was no
 block for, is read straight into the store** (`fos_scenes_backend_fetch`,
 the `spool_*` sink):
@@ -2209,10 +2238,23 @@ each (`store_sweep_behind`): emptying is a flash write for every page, and
 
 **A set over USB** (`usb_api scenes-deflated <set|put> <inflated bytes>
 <bytes>`, then a zlib stream of a JSON array of scenes). The browser flasher
-and the backend's flasher (`uploadScenesOverUsbAfterFlash`) send a set in
-batches of up to 512 KB of JSON, the most the board holds at once, each
-deflated: the first (`set`) is what `upload-scenes` takes, the rest (`put`)
-are added to it as one change each, written the way a whole set is
+and the backend's flasher (`uploadScenesOverUsbAfterFlash`) send the whole
+set deflated, as one `set`. Up to 512 KB of JSON (`FOS_SCENES_HELD_MAX_BYTES`)
+the board inflates it into memory and takes it as `upload-scenes` would.
+Past that it holds only the deflated bytes (`FOS_USB_API_MAX_UPLOAD`: 512 KB
+on 8 MB of flash, 4 MB on 32 MB) and inflates them as the scene store reads
+them (`fos_scenes_set_streamed`): each scene goes into a slot file no index
+names, through the sink a backend's answer past memory is read into
+straight (the `spool_*` sink, above), and the set is switched in one change, so a set is as big as
+`/state` has room for beside the one it replaces (`fos_scenes_room_for_set`,
+asked before READY). The body is read whole before it is inflated: the
+console has no flow control, and a slot file made while bytes come (a
+second on a 24 MB `/state`) would overrun the UART's buffer. A board that
+cannot take a set whole answers before READY (`bad upload length`: firmware
+before 2026-12-05, which held 512 KB of JSON at most, or more deflated bytes
+than it holds; `no room on /state`), and the page sends it in batches of
+512 KB of JSON: the first (`set`) replaces the set, the rest (`put`) are
+added to it as one change each, written the way a whole set is
 (`fos_scene_store_add_set`: unnamed slots, the index once). The board
 inflates with the ROM's tinfl and the stream's Adler-32 checks what came
 over the cable; firmware before it answers `unknown subcommand` before
@@ -2486,8 +2528,15 @@ request to a host and the ones after it:
 | github.com, lite.duckduckgo.com | 2.5 s, 1.3 s | as before | as before |
 
 GitHub and DuckDuckGo answer an offered session with a full handshake; a
-server that did so is not kept (its next connect offers none and is), so it
-never puts a host that does resume out of the table.
+server that did so, and never took one, is not kept (its next connect offers
+none and is), so it never puts a host that does resume out of the table. A
+server that has taken one keeps the session of a refusal (the table's
+`resumes`): Cloudflare's edge for frameos.net takes about half the tickets
+it is offered (`maps.frameos.net`, `scenes.frameos.net`: openssl from a
+desk, and the E1003's Map fetches in the bench, 2026-12-03), and dropping the session there made the connect
+after each refusal a full handshake too, two in three in all. On the E1003
+that is the Map sample's 0.45 s fetch becoming 1.6 to 1.9 s (the chain ends
+at a P-384 root).
 
 How: mbedTLS hands a session over at `mbedtls_ssl_handshake`, and ESP-IDF
 keeps one only inside an `esp_http_client`, of which the glue makes one a
@@ -2729,3 +2778,18 @@ drivers in the component (`EXTRA_PANELS` in the generator).
 set it from the frame's device) only chooses the boot-time default panel.
 Published release images remain per flash-size profile, but one generic image
 now covers all panels.
+
+### The USB disk
+
+`USB_DISK` is a panel with no glass: on an ESP32-S3 the board is a USB stick
+for a display that shows the pictures it finds on one (a Samsung EMDX), each
+picture a new stick of one file, put in by a replug in software
+(`components/frameos_display/usb_disk_panel.c` over TinyUSB's mass storage
+device, the volume `usb_disk_volume.c`, host-tested by
+`main/tests/test_fos_usb_disk.c`). Its size is the frame's (`set usb_width` /
+`usb_height`), halved on a board whose PSRAM it does not fit, and the canvas
+is its one buffer. Where it goes is `set usb_folder` / `usb_file` /
+`usb_replug`. In remote mode the board keeps no buffer: it pulls the plane's
+PNG and serves that. The chip's USB port is the display's, so the console is
+the UART's alone. `docs/usb-disk.md` is the whole story; it costs about 17 KB
+of flash and 3.7 KB of internal RAM (2026-12-06).

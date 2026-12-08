@@ -37,6 +37,7 @@ import {
 import type { ResponsesToolDefinition } from "./openai";
 import { retireAppsInScenes, withRetiredAppsReplaced } from "../retired-apps";
 import { formatLintIssues, lintScenes, type LintIssue } from "./scene-lint";
+import { sceneAppKey, sceneEdges, sceneNodes } from "../../../../../../frontend/src/utils/sceneApp";
 import { currentSceneAssignments, maxScenesPerFrame } from "../frame-scenes";
 import {
   declaredServiceSettingGroups,
@@ -791,6 +792,30 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+// An example's scenes as the model is shown them. Most samples are one app
+// (`"app"`, no nodes: docs/scene-apps.md). The scene guide teaches `app`, but
+// the examples are still shown as from before it did ("What is not there
+// yet": showing them as written runs the AI evals): such a scene goes as the
+// graph it stands for, its nodes where its `app` was. That is before the
+// apps' sources, which is where a long example is cut off.
+export function exampleScenesForModel(scenes: unknown[]): unknown[] {
+  return scenes.map((scene) => {
+    if (!sceneAppKey(scene)) {
+      return scene;
+    }
+    const graph: JsonObject = {};
+    for (const [key, value] of Object.entries(scene as JsonObject)) {
+      if (key === "app") {
+        graph.nodes = sceneNodes(scene);
+        graph.edges = sceneEdges(scene);
+      } else {
+        graph[key] = value;
+      }
+    }
+    return graph;
+  });
+}
+
 function truncateResult(serialized: string): string {
   if (serialized.length <= MAX_TOOL_OUTPUT_CHARS) {
     return serialized;
@@ -871,7 +896,7 @@ function newIssues(issues: LintIssue[], baseline: LintIssue[]): LintIssue[] {
 function partialSceneIssue(current: JsonObject, delivered: JsonObject): string | undefined {
   const ids = (scene: JsonObject) =>
     new Set(
-      (Array.isArray(scene.nodes) ? scene.nodes : [])
+      sceneNodes(scene)
         .map((node) => (node as JsonObject)?.id)
         .filter((id): id is string => typeof id === "string"),
     );
@@ -919,7 +944,7 @@ function coerceDeliveredScenes(rawScenes: unknown): unknown[] {
       return entry.scenes;
     }
     // A single scene object, unwrapped.
-    if (entry.nodes !== undefined || entry.id !== undefined || entry.name !== undefined) {
+    if (entry.nodes !== undefined || entry.app !== undefined || entry.id !== undefined || entry.name !== undefined) {
       return [entry];
     }
   }
@@ -1950,7 +1975,11 @@ export async function executeTool(
         });
       }
       return truncateResult(
-        JSON.stringify({ description: example.description, name: example.name, scenes: example.scenes }),
+        JSON.stringify({
+          description: example.description,
+          name: example.name,
+          scenes: exampleScenesForModel(example.scenes),
+        }),
       );
     }
     case "search_docs": {

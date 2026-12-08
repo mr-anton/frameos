@@ -25,6 +25,7 @@ from typing import Any, Optional
 from arq import ArqRedis as Redis
 from sqlalchemy.orm import Session
 
+from app.drivers.devices import USB_DISK_DEVICE_FOLDERS, USB_DISK_DEVICE_INKS, USB_DISK_DEVICES, USB_DISK_THIN_DEVICES
 from app.drivers.waveshare import convert_waveshare_source, get_variant_folder, get_variant_keys
 from app.utils.button_standard import default_event_map
 from app.models.frame import (
@@ -301,6 +302,17 @@ EMBEDDED_XTEINK_X4_PRO_SD_CARD_PINS = {
     "pwr": 5,
     "det": -1,
 }
+# The Waveshare ESP32-S3-RLCD-4.2's TF slot has no chip select either: a 1-bit
+# SD bus, CLK GPIO38, CMD GPIO21, D0 GPIO39, always powered (Waveshare's
+# 06_SD_Card example, sdcard_bsp.h). fos_board.c's k_sd_pins is the device copy.
+EMBEDDED_WAVESHARE_RLCD_4_2_SD_CARD_PINS = {
+    "cs": -1,
+    "sck": 38,
+    "miso": 39,
+    "mosi": 21,
+    "pwr": -1,
+    "det": -1,
+}
 EMBEDDED_SD_CARD_ASSETS_PRESET_PINS = {
     "waveshare_esp32_s3_photopainter": {
         "cs": 38,
@@ -328,6 +340,7 @@ EMBEDDED_SD_CARD_ASSETS_PRESET_PINS = {
     "elecrow_crowpanel_advance_2in8": EMBEDDED_ELECROW_CROWPANEL_ADVANCE_2IN8_SD_CARD_PINS,
     "elecrow_crowpanel_epd_4in2": EMBEDDED_ELECROW_CROWPANEL_EPD_4IN2_SD_CARD_PINS,
     "xteink_x4_pro": EMBEDDED_XTEINK_X4_PRO_SD_CARD_PINS,
+    "waveshare_esp32_s3_rlcd_4_2": EMBEDDED_WAVESHARE_RLCD_4_2_SD_CARD_PINS,
     # The Sticky's pins are defined further down; filled in after the table.
 }
 EMBEDDED_SD_CARD_ASSETS_DEFAULT_MAX_FREQUENCY_KHZ = 20_000
@@ -468,6 +481,37 @@ EMBEDDED_WAVESHARE_AMOLED_1_75_TOUCH = {"touchPins": "sda=15,scl=14,int=11,rst=4
 EMBEDDED_WAVESHARE_AMOLED_1_75_CODEC = {
     "codecPins": "mclk=42,bclk=9,ws=45,din=10,dout=8,pa=46",
     "i2cBuses": "sda=15,scl=14",
+}
+# Waveshare ESP32-S3-RLCD-4.2 (ESP32-S3-WROOM-1-N16R8: 16 MB flash, 8 MB octal
+# PSRAM): a 4.2" 400x300 reflective LCD, black and white with no backlight,
+# behind a Sitronix ST7305 on SPI: SCK11, MOSI12, CS40, D/C5, reset 41, its TE
+# line GPIO6 in the busy slot (not read). Driven as RLCD_ST7305_400x300
+# (components/frameos_display/rlcd_st7305.c). BOOT is GPIO0 and KEY GPIO18,
+# both active low. One I2C bus, SDA13/SCL14: the ES8311 speaker codec and the
+# ES7210 microphone codec with two microphones (I2S MCLK16, BCLK9, WS45, mic
+# data GPIO10, speaker data GPIO8, amplifier GPIO46), the PCF85063 clock
+# (0x51) and an SHTC3 sensor (0x70, not read). The TF slot is 1-bit SDMMC
+# (EMBEDDED_WAVESHARE_RLCD_4_2_SD_CARD_PINS) and the 18650's voltage reaches
+# GPIO4 (ADC1_CH3) through a 1/3 divider. From Waveshare's demo repository
+# (waveshareteam/ESP32-S3-RLCD-4.2: user_config.h, button_bsp.c, adc_bsp.cpp,
+# codec_board's S3_RLCD_4_2, the ESPHome configs) and the board's xiaozhi
+# config; hardware-unverified in FrameOS. fos_board.c and fos_console.c's
+# preset row are the device's copies: nothing provisions the codec and bus
+# strings.
+EMBEDDED_WAVESHARE_RLCD_4_2_PINS = {
+    "rst": 41,
+    "dc": 5,
+    "cs": 40,
+    "cs2": -1,
+    "busy": 6,
+    "sck": 11,
+    "mosi": 12,
+    "pwr": -1,
+}
+EMBEDDED_WAVESHARE_RLCD_4_2_GPIO_BUTTONS = [{"pin": 0, "label": "BOOT"}, {"pin": 18, "label": "KEY"}]
+EMBEDDED_WAVESHARE_RLCD_4_2_CODEC = {
+    "codecPins": "mclk=16,bclk=9,ws=45,din=10,dout=8,pa=46",
+    "i2cBuses": "sda=13,scl=14",
 }
 # Espressif ESP-Mosaico V1.2 (ESP32-S31NRV32, 16 MB flash, 32 MB PSRAM): the
 # square 2.16" 480x480 AMOLED, a CO5300 on QSPI (CS50, SCLK42, D0-D3
@@ -652,7 +696,10 @@ EMBEDDED_XIAO_EPAPER_DRIVER_BOARD_PINS = {
 # 4000 Hz). The rest of the board — the PDM microphone on 19/20/38, the GT911
 # touch panel, the sensor bus with the BQ27220 fuel gauge, the TF socket on the
 # panel bus — is in the tables below. No battery divider: the gauge reads the
-# 750 mAh cell (fos_gauge.c), so no batteryPin.
+# 750 mAh cell (fos_gauge.c), so no batteryPin. The glass's controller is an
+# SSD1677 or, on the boards from November 2026, an SSD2677: EPD_3in97 asks it
+# at boot and runs EPD_3in97_SSD2677 where it answers as one
+# (components/frameos_display/epd_3in97_ssd2677.h).
 EMBEDDED_SEEED_STICKY_PINS = {
     "rst": 17,
     "dc": 16,
@@ -802,6 +849,7 @@ EMBEDDED_SOUND_PRESETS = frozenset({
     "seeed_reterminal_e1004",
     "waveshare_esp32_s3_photopainter",
     "waveshare_esp32_s3_epaper_13_3e6",
+    "waveshare_esp32_s3_rlcd_4_2",
     # Its vibration motor plays the notes: a click is a tick on the wrist.
     "elecrow_crowpanel_watch_2in01",
     "elecrow_crowpanel_advance_2in8",
@@ -1159,6 +1207,27 @@ EMBEDDED_HARDWARE_PRESETS: dict[str, dict[str, Any]] = {
             "preset": "waveshare_esp32_s3_touch_amoled_1_75",
             "mountPath": "/srv/assets",
             "pins": EMBEDDED_WAVESHARE_AMOLED_1_75_SD_CARD_PINS,
+            "maxFrequencyKHz": EMBEDDED_SD_CARD_ASSETS_DEFAULT_MAX_FREQUENCY_KHZ,
+        },
+    },
+    # Waveshare ESP32-S3-RLCD-4.2: the 4.2" 400x300 reflective LCD in black
+    # and white; see EMBEDDED_WAVESHARE_RLCD_4_2_PINS.
+    "waveshare_esp32_s3_rlcd_4_2": {
+        "device": "rlcd.st7305_400x300",
+        "flashSize": "16MB",
+        "psramMB": 8,
+        "pins": EMBEDDED_WAVESHARE_RLCD_4_2_PINS,
+        "gpioButtons": EMBEDDED_WAVESHARE_RLCD_4_2_GPIO_BUTTONS,
+        # The 18650 through a 1/3 divider on GPIO4 (Waveshare's 03_ADC_Test
+        # multiplies the calibrated pin voltage by 3).
+        "batteryPin": 4,
+        "batteryDivider": 3.0,
+        **EMBEDDED_WAVESHARE_RLCD_4_2_CODEC,
+        "sdCardAssets": {
+            "enabled": True,
+            "preset": "waveshare_esp32_s3_rlcd_4_2",
+            "mountPath": "/srv/assets",
+            "pins": EMBEDDED_WAVESHARE_RLCD_4_2_SD_CARD_PINS,
             "maxFrequencyKHz": EMBEDDED_SD_CARD_ASSETS_DEFAULT_MAX_FREQUENCY_KHZ,
         },
     },
@@ -1528,6 +1597,9 @@ EMBEDDED_BOARD_KEYS: dict[str, list[dict[str, Any]]] = {
     "sunton_esp32_8048s070": _ONE_SCREEN_KEY_BOOT,
     "guition_esp32_4848s040": [],
     "waveshare_esp32_s3_touch_amoled_1_75": [{"label": "PWR", "role": "screen"}, {"label": "BOOT", "role": "primary"}],
+    # BOOT is the Action key (held, it talks: the ES7210's microphones), as
+    # Waveshare's own xiaozhi firmware for the board has it; KEY is Next.
+    "waveshare_esp32_s3_rlcd_4_2": [{"label": "BOOT", "role": "primary"}, {"label": "KEY", "role": "next"}],
     # The Mosaico's AI key is its Action (held, it talks: the codec's
     # microphone) and BOOT its Screen; POWER is the power chip's.
     "espressif_esp_mosaico": [{"label": "AI", "role": "primary"}, {"label": "BOOT", "role": "screen"}],
@@ -1673,12 +1745,23 @@ EMBEDDED_EXTRA_PANELS = {
     # The Elecrow CrowPanel 4.2"'s glass in black and white on Elecrow's
     # waveforms, with partial updates (EPD_4in2.c, whose own entry is four greys).
     "EPD_4in2_BW": FOS_PIXEL_1BPP,
+    # The reTerminal Sticky's glass with an SSD2677 (components/
+    # frameos_display/epd_3in97_ssd2677.c), which EPD_3in97 runs where the
+    # glass answers as one.
+    "EPD_3in97_SSD2677": FOS_PIXEL_1BPP,
     # The XTEINK X4 Pro's 4.26" glass by batch (components/frameos_display/
     # xteink_x4pro.c): the panel that asks the controller which it is, and
     # the two UltraChip ones to name (the SSD1677 batches are EPD_4in26).
     "EPD_4in26_X4PRO": FOS_PIXEL_1BPP,
     "EPD_4in26_UC8179": FOS_PIXEL_1BPP,
     "EPD_4in26_UC8279": FOS_PIXEL_1BPP,
+    # The Waveshare ESP32-S3-RLCD-4.2's reflective LCD (components/
+    # frameos_display/rlcd_st7305.c): black and white, written whole.
+    "RLCD_ST7305_400x300": FOS_PIXEL_1BPP,
+    # A USB stick for a display that reads one (components/frameos_display/
+    # usb_disk_panel.c, docs/usb-disk.md): its picture in RGB565, at the
+    # frame's size, the BMP or the plane's PNG computed from it.
+    "USB_DISK": FOS_PIXEL_RGB565,
 }
 EMBEDDED_PANEL_FORMATS.update(EMBEDDED_EXTRA_PANELS)
 # Device keys for those panels (the `waveshare.<key>` convention does not fit).
@@ -1694,9 +1777,15 @@ EMBEDDED_DEVICE_PANELS = {
     "lcd.st7789_320x240": "LCD_ST7789_320x240",
     "waveshare.EPD_5in79_BW": "EPD_5in79_BW",
     "waveshare.EPD_4in2_BW": "EPD_4in2_BW",
+    "waveshare.EPD_3in97_SSD2677": "EPD_3in97_SSD2677",
     "waveshare.EPD_4in26_X4PRO": "EPD_4in26_X4PRO",
     "waveshare.EPD_4in26_UC8179": "EPD_4in26_UC8179",
     "waveshare.EPD_4in26_UC8279": "EPD_4in26_UC8279",
+    "rlcd.st7305_400x300": "RLCD_ST7305_400x300",
+    # usb.disk first: what a board reporting USB_DISK is (embedded_device_for_panel).
+    "usb.disk": "USB_DISK",
+    "samsung.em32dx_usb": "USB_DISK",
+    "samsung.em32dx_usb_thin": "USB_DISK",
 }
 EMBEDDED_SUPPORTED_PANELS = {"none", *EMBEDDED_PANEL_FORMATS.keys()}
 EMBEDDED_FLASH_OFFSET = "0x0"
@@ -2009,6 +2098,9 @@ def embedded_render_mode_for_frame(frame: Frame) -> int:
     into remote/thin-client mode in device_config or embedded metadata.
     Platforms without local-render support (no PSRAM) are always remote."""
     if not embedded_platform_spec_for_frame(frame)["localRenderSupported"]:
+        return EMBEDDED_RENDER_REMOTE
+    # The EM32DX's thin client is the plane's by its name (docs/usb-disk.md).
+    if frame.device in USB_DISK_THIN_DEVICES:
         return EMBEDDED_RENDER_REMOTE
     for source in (frame.device_config, frame.embedded):
         if isinstance(source, dict):
@@ -2502,6 +2594,10 @@ def check_embedded_panel_fits_memory(frame: Frame) -> None:
     panel = embedded_panel_for_frame(frame)
     if panel == "none" or embedded_render_mode_for_frame(frame) == EMBEDDED_RENDER_REMOTE:
         return
+    # A USB disk always fits: the firmware halves its picture until it does
+    # (fos_usb_volume_fit, docs/usb-disk.md), which is the 8 MB board's way.
+    if panel == "USB_DISK":
+        return
     from app.drivers.devices import device_dimensions
 
     dims = device_dimensions(frame.device)
@@ -2604,6 +2700,78 @@ def _embedded_device_config_value(frame: Frame, *keys: str) -> object:
         if key in device_config:
             return device_config[key]
     return None
+
+
+# The USB disk's file name pattern and replug time when nothing says
+# (embedded/esp32 usb_disk_panel.h), and the bounds the firmware keeps.
+USB_DISK_FILE_DEFAULT = "frameos-{n}"
+# What a USB disk's display shows a picture in (docs/usb-disk.md "Colors"):
+# "rgb" any color, the picture as it is (a TV); "spectra6" the six inks of
+# E Ink's Spectra 6, which FrameOS dithers it to.
+USB_DISK_INKS = ("rgb", "spectra6")
+USB_DISK_INKS_DEFAULT = "rgb"
+USB_DISK_REPLUG_MS_DEFAULT = 1500
+USB_DISK_NAME_FORBIDDEN = set('"*/:<>?\\|')
+
+
+def usb_disk_name_ok(name: str) -> bool:
+    """A folder or file name a FAT stick holds, as the firmware checks it
+    (fos_usb_volume_name_ok): 1 to 63 bytes of printable ASCII, none of
+    " * / : < > ? \\ |, not . or .., no space or dot at either end."""
+    if not name or len(name) > 63 or name in {".", ".."}:
+        return False
+    if name[0] in " ." or name[-1] in " .":
+        return False
+    return all(32 <= ord(c) < 127 and c not in USB_DISK_NAME_FORBIDDEN for c in name)
+
+
+def usb_disk_pattern_ok(pattern: str) -> bool:
+    """A file name pattern the firmware takes (fos_usb_volume_pattern_ok):
+    with each {n} ten digits, a valid name of at most 58 bytes."""
+    if not pattern:
+        return False
+    name = pattern.replace("{n}", "4294967295")
+    return len(name) + 5 < 64 and usb_disk_name_ok(name)
+
+
+def embedded_usb_disk_settings(frame: Frame) -> dict[str, Any] | None:
+    """A USB disk frame's stick (docs/usb-disk.md): its folder ("" the root;
+    the device's own, SAMSUNG_E-Paper for an EMDX, unless device_config's
+    usbFolder says), file name pattern, replug time, the picture's size (the
+    display's own: the frame's, unturned) and the display's inks (the
+    device's unless device_config's usbInks says). None for any other
+    frame."""
+    if frame.device not in USB_DISK_DEVICES:
+        return None
+    # Unset or empty is the device's own folder; "/" is the stick's root.
+    folder = _embedded_device_config_value(frame, "usbFolder", "usb_folder")
+    if not isinstance(folder, str) or not folder.strip():
+        folder = USB_DISK_DEVICE_FOLDERS.get(frame.device or "", "")
+    folder = "" if folder.strip() == "/" else folder.strip()
+    if folder and not usb_disk_name_ok(folder):
+        folder = USB_DISK_DEVICE_FOLDERS.get(frame.device or "", "")
+    file = _embedded_device_config_value(frame, "usbFile", "usb_file")
+    if not isinstance(file, str) or not usb_disk_pattern_ok(file.strip()):
+        file = USB_DISK_FILE_DEFAULT
+    replug = _embedded_device_config_value(frame, "usbReplugMs", "usb_replug_ms")
+    if not isinstance(replug, int) or isinstance(replug, bool) or not 0 <= replug <= 60000:
+        replug = USB_DISK_REPLUG_MS_DEFAULT
+    from app.drivers.devices import device_dimensions
+
+    dims = device_dimensions(frame.device) or (1920, 1080)
+    width = frame.width if isinstance(frame.width, int) and 64 <= frame.width <= 8192 else dims[0]
+    height = frame.height if isinstance(frame.height, int) and 64 <= frame.height <= 8192 else dims[1]
+    inks = _embedded_device_config_value(frame, "usbInks", "usb_inks")
+    if not isinstance(inks, str) or inks.strip() not in USB_DISK_INKS:
+        inks = USB_DISK_DEVICE_INKS.get(frame.device or "", USB_DISK_INKS_DEFAULT)
+    return {
+        "folder": folder,
+        "file": file.strip(),
+        "replugMs": replug,
+        "width": width,
+        "height": height,
+        "inks": inks.strip(),
+    }
 
 
 def _provisioning_setting(key: str, value: object, secret: bool = False) -> dict[str, Any]:
@@ -2768,6 +2936,15 @@ def embedded_provisioning_plan(frame: Frame, published_assets: Optional[set[str]
     auto_rotate = _embedded_device_config_value(frame, "autoRotate", "auto_rotate")
     if isinstance(auto_rotate, bool):
         settings.append(_provisioning_setting("auto_rotate", 1 if auto_rotate else 0))
+    usb_disk = embedded_usb_disk_settings(frame)
+    if usb_disk is not None:
+        # The console's root is "/" (a `set` takes no empty value).
+        settings.append(_provisioning_setting("usb_folder", usb_disk["folder"] or "/"))
+        settings.append(_provisioning_setting("usb_file", usb_disk["file"]))
+        settings.append(_provisioning_setting("usb_replug", usb_disk["replugMs"]))
+        settings.append(_provisioning_setting("usb_width", usb_disk["width"]))
+        settings.append(_provisioning_setting("usb_height", usb_disk["height"]))
+        settings.append(_provisioning_setting("usb_inks", usb_disk["inks"]))
     cpu_mode = _embedded_device_config_value(frame, "cpuMode", "cpu_mode")
     if isinstance(cpu_mode, str) and cpu_mode in EMBEDDED_CPU_MODES:
         settings.append(_provisioning_setting("cpu_mode", cpu_mode))

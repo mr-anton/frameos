@@ -1210,14 +1210,25 @@ limit while the old layout gets the same image.
   43 string literals (`contractEventIndex`, 1.2 KB): one text read in place
   (`generate_events_contract.py`). The Bluetooth card's paired and found rows
   are one function.
-- **The next table, not built:** the firmware's settings are code per key in
-  six places (`fos_config_init` / `fos_config_save`, `cmd_set`,
-  `fos_settings_apply`, `fos_http_status_json`,
-  `fos_settings_describe_changes`): 17.9 KB of code on main, and `cmd_set`'s
-  4 KB of strings. Most of each key's code is its NVS call and its name; a
-  table of key, NVS type, offset and size read by one loop per place (what
-  the app loaders got in #429, −60 KB) would leave the validations that are
-  really per key.
+- **The next table, built (greenfield step 5.3, 2026-12-07): −5,312.** The
+  firmware's settings were code per key in six places (`fos_config_init` /
+  `fos_config_save`, `cmd_set`, `fos_settings_apply`, `fos_http_status_json`,
+  `fos_settings_describe_changes`; and the cloud's `ws_handle_set_settings`
+  and hello report beside them). Now one generated table of 74 rows
+  (`settings-store.json` → `fos_settings_store_gen.h`, 28 B a row: 2,072 B,
+  and 3,073 B of names) read by one loop per place in `fos_settings_table.c`
+  (1.9 KB of code). Per function against greenfield-step1: `fos_config_save`
+  −2,355, `fos_settings_apply` −2,133 (and −184 of strings), `cmd_set`
+  −1,723 and −1,446 of strings, `fos_config_init` −1,464 and −612,
+  `fos_settings_describe_changes` −1,106 and −492, `ws_handle_set_settings`
+  −956 and −452, `load_defaults` −386, `add_hardware_json` −309 and −143,
+  three parsers no caller needs any more −245; the table +7,583. The
+  `.bin` is −5,312: about −11.0 KB of code, −1.9 KB of strings net (the
+  map counts a merged string twice, in its object and in the pool it went
+  to, here the −1,447 "attributed to efuse"), +7.6 KB for the table. Left: `fos_http_status_json`
+  (a status document whose key order is read by the planes and the bench)
+  and the frame page's apply. The row could be 24 B (an enum's names by
+  index): −300 B, not done.
 - Static internal RAM: +19 KB, almost all of it controller code that runs
   from IRAM and is there whether Bluetooth is on or not. The controller's own
   `.data` / `.bss` is 1.1 KB (`_bt_*` / `_bt_controller_*` symbols), all that
@@ -1387,10 +1398,9 @@ unchanged except where the table says (a QOI on an ESP32, a Table's order).
 
 Looked at and kept: blend modes (a field of render/image and render/svg),
 chrono's `format` / `parseTs` (the JS chrono bindings), `zip_entry` (the JS
-assets API), GIF and BMP (decision 2026-11-21). Not done, needs work: std/xml
-(`parsexml`, `xmlparser`, `xmltree`, `strtabs`, about 10 KB) leaves only if
-the SVG reader's fast parser learns entities, text and CDATA and the Nim
-`xmlToJson` app is retired to JavaScript; kept for now (2026-11-21).
+assets API), GIF and BMP (decision 2026-11-21). std/xml (`parsexml`,
+`xmlparser`, `xmltree`, `strtabs`, about 10 KB) was kept here for its two
+users; both went on 2026-12-07 ("std/xml leaves" below).
 
 ## The web, slimmed by the runtime: +15,520 (2026-11-24)
 
@@ -1441,6 +1451,35 @@ Measured and left out: `CONFIG_MBEDTLS_ECP_FIXED_POINT_OPTIM` takes 10 to
 25 % off a full ECDSA handshake (Hacker News 3.0 → 2.7 s, Wikipedia 2.1 →
 1.6 s to the first byte) for +10,800 bytes; a resumed session is 0.2 to 1.1 s
 for 1,440, and that is what a second page of a site gets.
+
+## std/xml leaves: −10,320 (2026-12-07)
+
+std/xml had two users on a frame: the Nim `data/xmlToJson` app and pixie's
+SVG reader, which read markup an app writes with a fast parser of its own and
+anything else (text, entities, CDATA, a declaration, an error to report)
+through std/xmlparser. Both went in one change, measured against
+greenfield-step1 built at the same paths (3,459,488 → 3,449,168):
+
+| | bytes |
+|---|---:|
+| std/xml: `parsexml` 5,414, `xmlparser` 2,573, `strtabs` 1,212, `xmltree` 936, `hashes` and `lexbase` 261 | −10,396 |
+| `data/xmlToJson` and its loader, retired to `repo/apps/json/xmlToJson` (docs/retired-apps.md) | −2,664 |
+| pixie's `parseSvgNodes`: one reader of all of XML, in place of the fast parser and the way to std | +1,806 |
+| what moved around them (identical-code folding's representatives, `sceneSettings` +1,518 of it) | +934 |
+
+The reader is std/parsexml's tokenizer and std/xmlparser's tree builder
+ported to read the markup in place: a token's text is cut out of it a run at
+a time, where std adds it a character at a time. It reads what std reads,
+node for node, and fails where std fails with std's first error at the same
+line and column (`pixie/tests/test_svg_xml.nim` compares the two on pixie's
+SVG corpus and 30,000 fuzzed documents; 330,000 were compared while it was
+written). It is faster than both of the old paths on the host: Ghostscript's
+tiger 238 → 141 µs (it went the fast way), 2,000 rectangles an app wrote
+1,020 → 930 µs, 300 lines of `<text>` with entities 600 → 250 µs (it went
+through std). The XML to JSON app is the same tokenizer in TypeScript
+(60,000 fuzzed documents compared with the Nim app's output, errors and
+their positions included); its error text says `line 1, column 6:` where
+std said `unknown_xml_doc(1, 6) Error:`.
 
 ## Dead ends
 
@@ -1648,6 +1687,65 @@ until the next console line arrived: the E1002 did the same on 2026-11-20
 (a scene switcher close), before any of this, so it is the E1002's own
 (worth its own look), not this change's.
 
+## QuickJS's hot functions together
+
+Between 2026.11.17 and main 4ca8102ad the frame bench's CPU score fell from
+1228 to 1201 on the Elecrow 2.8" and from 1224 to 1196 on the watch, all of
+it the JSON loop (`JSON.stringify` and `JSON.parse` of 200 rows, ten times):
+512 to 558 ms, with int, float and str the same within 1 ms. Bisected on the
+2.8" in turn (the CPU scene, median of five warm renders, ms):
+
+| build | JSON |
+|---|---:|
+| 2026.11.17 | 512 |
+| dfea80152 (before #1210) | 519 |
+| #1210 (the veneer islands) | 480 |
+| #1215 (link order written again) | 537 |
+| #1216 | 533 |
+| main 4ca8102ad | 557 / 558 / 558 / 560 / 563 |
+| main, `dtoa.c`, `cutils.c` and the glue's calls direct again | 561 |
+| main relinked with 12 / 16 / 1,024 / 2,048 bytes of padding before QuickJS | 559 / 548 / 534 / 544 |
+
+No commit touched QuickJS, and the veneers are not it (direct calls again
+change nothing; #1210 was the fastest build of all). A few bytes of padding
+in front of QuickJS move it up to 25 ms. Each build is steady to ±5 ms over its five
+renders: what moves it is where the code lands. The S3's instruction cache
+is 32 KB, eight ways of 128 sets of 32-byte lines, so code 4 KB apart shares
+a set. QuickJS is 330 KB of the image, and the ~100 functions the JSON loop
+runs (the tokenizer, the property and atom code, the string buffers,
+`js_dtoa`, the allocator) were spread over all of it: which of them evicted
+which was chance, dealt again by every change anywhere before or inside it.
+
+`quickjs_hot.txt` lists QuickJS's hot functions and `link_order.py emit
+--hot` places them together, before the rest of `quickjs_hot.c.obj`
+(each function's literal pool and code, and its GCC clones). The list is
+`tools/quickjs_hot.py`'s: the CPU benchmark's four loops run in a QuickJS
+built on the host from the same sources with gprof, and every function that
+ran 500 times a pass or 0.5 % of the time, hottest first: 97 functions,
+about 35 KB on the image. The interpreter's loop (`JS_CallInternal`, 28 KB)
+is left where it is. Nothing is copied or aligned: the image is 240 bytes
+smaller (3,409,392 -> 3,409,152, a1ddbe967; one veneer island lands inside
+the group, which costs nothing).
+
+On the 2.8", relinks of main 4ca8102ad: the group 452, the group behind the
+same 12 / 16 / 1,024 bytes of padding 450 / 451 / 451. The branch against its
+base, built and flashed in turn (full benchmark suite):
+
+| 2.8", ms | base A | branch B | base A | branch B |
+|---|---:|---:|---:|---:|
+| JSON (cpu) | 549 | 451 | 548 | 452 |
+| int / float / str (cpu) | 663 / 1113 / 360 | 664 / 1117 / 359 | 665 / 1116 / 361 | 664 / 1116 / 360 |
+| raster | 1073 | 1079 | 1082 | 1074 |
+| UI / image | 115 / 892 | 116 / 898 | 116 / 895 | 117 / 895 |
+| animation, fps | 11.6 | 11.7 | 11.65 | 11.7 |
+
+JSON 18 % faster, and faster than any build before it (2026.11.17: 512): the
+CPU score 1206 -> 1266 on the 2.8".
+
+The other three loops, raster, the UI, the image and the animation stay
+within 1 % (the run-to-run spread). Rerun the tool when QuickJS is updated
+or the benchmark's loops change, then bench the CPU scene against main.
+
 ## Measured, needs a decision
 
 | Lever | Saves | Cost |
@@ -1688,7 +1786,7 @@ the nimcache objects); `data/localImage` is retired by #979.
 | `render/image` | 4,229 | core |
 | `data/downloadUrl` | 3,882 | easy (`fetchText`) |
 | `render/svg` | 3,383 | easy (`frameos.svg`) |
-| `data/xmlToJson` | 2,764 | easy; with the SVG reader's std/xml path, 12,874 together (the fast parser must learn entities, text and CDATA first) |
+| `data/xmlToJson` | 2,764 | retired 2026-12-07 with std/xml ("std/xml leaves", above) |
 | `render/gradient` | 2,763 | easy, pixels differ |
 | `data/qr` | 2,275 | kept on purpose (the access key) |
 | `data/rotateImage`, `resizeImage`, `newImage`, `downloadImage`, `render/color`, `opacity` | 1,878 / 1,179 / 1,101 / 1,740 / 1,053 / 1,037 | the image apps also feed the planner's zero-copy target fusions, which a JS app would lose |
@@ -1764,6 +1862,17 @@ bytecode), not built:
   link order misses QuickJS's objects and the image grows ~6 KB.
 - `drop_nim_dead_checks.py`, `fold_identical_code.py --report` and the
   map's cross-reference table answer "who calls this" without a disassembler.
+- `embedded/esp32/tools/cut_reach.py --build <build> --cut <regex>` says
+  what deleting the code behind a cut would save, before anyone deletes it:
+  the flash sections reachable from the C shell, ESP-IDF and the libraries
+  without the cut and not with it (the map's input sections, the objects'
+  relocations), by object. A table of function addresses counts as reached,
+  so the number is a lower bound. Measured 2026-12-04 on main 835feeb2b
+  (S3 generic): the scene compiler and what only it reaches, cut at
+  `compileScene`, 24,694 B; the graph's whole runtime (the compiler, the
+  interpreter's graph half 18.6 KB, the fifteen Nim apps and what only they
+  reach 76.6 KB, the planner 7.8 KB) 159,401 B, inside the −120 to −165 KB of
+  `docs/perf-todo.md`.
 
 ---
 
@@ -1903,6 +2012,17 @@ going through the SPI mount's own retry loop, probe and log lines
 (`mount_once`), not a copy of them, is 498 less of `fos_assets_sd.c`. A
 host driver of our own would be the next cut; not done.
 
+## The Sticky's SSD2677 (2026-12-05)
+
+The Stickies from November 2026 have an SSD2677 for glass (Seeed's
+PCN20261111-001), which `EPD_3in97` asks about at boot and drives as
+`EPD_3in97_SSD2677`, measured against main (12dba4287) by two local builds
+of the 32 MB S3 image: **+1,504 app bytes**. The driver's object is 1,571
+bytes and the stream's packing 200; the probe's clocking moved out of
+`xteink_x4pro.c` into `epd_probe.c` (665), which both boards share, so the
+Sticky's probe is its 0x70 read alone. Its init is one byte table walked by
+one loop, as the X4 Pro's UltraChip drivers are; the bus at 10 MHz was +32.
+
 ---
 
 # Back under 90 %? Bluetooth's +157 KB, and everything else (2026-12-02)
@@ -1916,6 +2036,49 @@ after #1210 and the day's other merges). The 16 and
 looked at side by side (ESP-IDF and the vendor libraries, the C shell and
 the drivers, the Nim runtime, rodata compressed into PSRAM) plus the Nim
 checks one kind at a time.*
+
+## The Waveshare ESP32-S3-RLCD-4.2 (2026-12-05)
+
+The preset: its ST7305 reflective LCD drawn as a 1-bit panel through the
+shared EPD SPI module (`rlcd_st7305.c`), and a row in the board tables and
+the console's `set hardware`. The driver alone, compiled at -Os with
+`xtensa-esp32s3-elf-gcc` 14.2: 533 bytes of code, 144 of literals and 113 of
+command tables (790). Its bring-up and window are byte tables walked by one
+loop, as the UltraChip drivers' are, and the picture goes out converted 300
+bytes at a time from the stack, so it holds no buffer of its own. Its codec,
+clock, bus and TF slot are rows in `fos_board.c`'s tables and its keys a row
+in the generated maps: no new code. That it is fast, an LCD, is
+`fos_display_fast` (a name compare) and one more flag the runtime reads at
+init (`boardPanelFast`). The whole change on the S3 image, against
+v2026.12.0 (#1244's firmware-size comment): +1,104 bytes, of which the
+display drivers +700, the string pool +234, the firmware shell +90 and the
+Nim core +87; the S31 image +1,024.
+
+## The USB disk (2026-12-06)
+
+The `USB_DISK` panel (docs/usb-disk.md): the S3 as a USB stick for a display
+that shows one, on TinyUSB's mass storage device (`espressif/tinyusb` 0.18,
+the S3's alone: `components/frameos_display/idf_component.yml`). Measured by
+`esp_idf_size --files` on a local 8 MB S3 build: TinyUSB's device stack
+10,857 bytes of code and 48 of rodata (`usbd.c` 3,227, `dcd_dwc2.c` 3,182,
+`msc_device.c` 2,152, `tusb_fifo.c` 1,013 and the rest), the volume
+(`usb_disk_volume.c`, a FAT16 stick computed sector by sector, nothing of it
+kept) 3,169, the panel (`usb_disk_panel.c`) 2,428: about 16.5 KB, and the
+settings, console keys and the thin client's PNG pull in `fos_client.c` a few
+hundred bytes more. Internal RAM: 2.8 KB of TinyUSB's `.bss` (the 2 KB
+endpoint buffer most of it) and 0.7 KB of the panel's; the overlay that keeps
+what a host writes (128 KB) and the seen map are PSRAM, allocated only when a
+USB disk starts. Nothing was cut to make room: the S3 image has no other way
+to be a stick, and the S31 (whose USB is its console's) and the C3 (no OTG
+port) build none of it.
+
+The same day, a display of Spectra 6's inks (the EMDX) got FrameOS's own
+dither, written in the inks' pure colors (docs/usb-disk.md "Colors": the
+canvas dithered in place, `inkUsbDiskCanvas`, one more instantiation of
+`forEachPaletteDithered`), the file numbers kept in NVS (the display caches
+by name), the picture turned into the display's shape and the `usb_inks`
+setting: 4,256 bytes more on the S3 image, between the build before them
+and the one after (0x34b910 to 0x34c9b0, 4% of the slot still free).
 
 ## The cuts that change nothing, and the ones declined
 
@@ -2015,4 +2178,5 @@ every image draw, OverwriteBlend included: hot. `blends` is the modes above.
 - Generic instances: `=destroy` 131 / 24.7 KB, `get` 53 / 13.4 KB, `=copy`
   8.9 KB, `=sink` 8.4 KB, `[]=` 7.9 KB, `[]` 7.1 KB, `delete` 6.0 KB,
   `setLen` 5.3 KB; a shared raiser for `delete`'s IndexDefect message 1–2 KB.
-- The settings as one field table: −1.5 to −2 KB, a rewrite of six places.
+- (Built in greenfield step 5.3, −5,312.) The settings as one field table:
+  estimated here at −1.5 to −2 KB, a rewrite of six places.
