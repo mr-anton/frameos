@@ -1770,8 +1770,8 @@ WeakRef/FinalizationRegistry −1,504, `Math.sumPrecise` −1,440, Reflect −99
 `groupBy` −928, `RegExp.escape` −512, the SharedArrayBuffer constructor
 −320; all but Proxy and Reflect together −23,792. No repo app or scene uses
 them, and the owner keeps them: "they seem useful". Proxy is no longer only a
-scene's either: the programs' kit (`__S`, `__C`) and the app prelude
-(`__frameosProxy`) use it. Do not propose these again.
+scene's either: the programs' kit (`__S`, `__C`) uses it (the app prelude's
+`__frameosProxy` went in greenfield step 2.1). Do not propose these again.
 
 ## The Nim apps, by what would leave
 
@@ -2180,3 +2180,69 @@ every image draw, OverwriteBlend included: hot. `blends` is the modes above.
   `setLen` 5.3 KB; a shared raiser for `delete`'s IndexDefect message 1–2 KB.
 - (Built in greenfield step 5.3, −5,312.) The settings as one field table:
   estimated here at −1.5 to −2 KB, a rewrite of six places.
+
+## Without the graph's runtime (2026-12-08)
+
+Not a cut that is taken: a measure (`docs/greenfield.md` step 1.7). A scene
+that is one app no longer stands on its graph (`docs/scene-apps.md`), so the
+runtime builds with `-d:frameosNoGraph`
+(`FRAMEOS_EXTRA_NIM_FLAGS=-d:frameosNoGraph`), in which a scene is an app or
+does not start. Against main 6d2a6aab9 (3,451,728 B) on the ESP32-S3 generic
+image:
+
+- the default build: **+768** (the one-app scene's own start +417;
+  `runSceneApp` +233, which no longer borrows the graph's helpers;
+  `placeImage` +461 against −454 in `render/image`). Not kept: painting
+  "Error rendering image" when the picture cannot be placed, 520 B for a
+  draw that fails only when memory does (it is the listener's error line);
+- the apps-only build: **−175,632** (3,276,096 B, 90.9 % of the slot).
+
+By the linker map, the branch's default build against its apps-only build
+(176,797 listed, 176,400 by the image):
+
+| What leaves | Bytes |
+|---|---:|
+| the Nim apps and their loaders (`localImage` 9.1 KB, `split` 7.9, `zoomPan` 5.3, `text` 5.1, `svg` 3.2, `image` 2.6, `gradient` 2.4, …) | 47,355 |
+| `interpreter.nim`: the program, its natives, the node cache, the hints | 26,444 |
+| `scene_compiler.nim` | 24,267 |
+| `utils/text.nim` (render/text's alone) | 12,407 |
+| `app_config`, `cache_key`, `app_capabilities`, `node_config`, `utils/url` | 10,954 |
+| `Table` and set instances | 8,436 |
+| `planner.nim` | 7,743 |
+| `js_runtime/runtime.nim`: the kit's bytecode and its loader | 7,165 |
+| spool, `Value`'s readers, types | 6,062 |
+| `apps/apps.nim` (the registry) | 5,420 |
+| `utils/resample.nim` (render/zoomPan's alone, an -O2 module) | 4,299 |
+| the rest (stdlib 5.0 KB, strings, small pieces of twenty modules) | 16,245 |
+
+It is the ceiling of step 1.7, not its result: what a lowered graph still
+calls (a picture placed, text, a view of the canvas, another app of the
+scene) comes back out of it.
+
+## The drivers' sequences in their own source: −4,064 (2026-12-11)
+
+What #1209 did at the copy step (declined: "I'd rather update the drivers
+than hack them after"), done in the drivers (`docs/greenfield.md` step 6.1).
+In the 73 vendored drivers the firmware links, each run of five or more
+constant `SendCommand` / `SendData`, `DEV_Delay_ms` and busy waits is a
+`static const UBYTE` table in the driver's source, written with the
+`SEQ_*` macros both `DEV_Config.h` files declare, and one
+`DEV_Sequence(seq, &ops)` call (`DEV_Sequence.c`); a driver's ops table
+names its own `SendCommand`, `SendData` and busy wait. 218 tables,
+written by `frameos/tools/epd_sequences.py`. The fold
+(`fold_panel_helpers.py`) points an ops table at the shared definitions of
+the helpers it folds (an address taken names the shared function, so no
+forwarder is made out of line).
+
+Against main 1b32003af on the S3 generic image: 3,482,848 → 3,478,784 B.
+The drivers −4,162 B, `DEV_Sequence.c` +107, the fold's shared helpers −62;
+everything else moved by call lengths, ±0 in all. About 2,070 calls fewer in
+flash. #1209 measured −5,120 for its form on the image of 2026-12-02; it
+also shared one ops table between drivers whose helpers all fold, not done
+here (at most about 18 tables of 12 bytes).
+
+`test_epd_bus_traces.py` holds every one of those drivers to the trace in
+`epd_bus_traces.json`, written from main's drivers before the change (90
+traces: init, clear, display and sleep, and the partial waveforms), as
+written and as the ESP32 build copies them. Breaking the delay's high byte,
+sending commands as data and dropping the busy wait each fail it.

@@ -32,9 +32,14 @@ canvas spec `frameos.image(...)` makes.
 
 ## How it works
 
-The prelude's JSX factory (`__frameosJsx`, `js_runtime/runtime.nim`) makes
+The JSX factory (`__frameosJsx`, in C: `js_runtime/jsx_native.nim`) makes
 plain `{type, props}` objects and calls a function component on the spot, so
-what `get()` returns is a tree of elements. The runtime reads that tree
+what `get()` returns is a tree of elements. (The prelude in
+`js_runtime/runtime.nim` has the same factory in JavaScript, for a context
+the C one could not be put in. It is a property of the global object and
+must stay one: as a global `const` it was found before the property the C
+factory is installed as, so from its first day to 2026-12-08 the C factory
+was never the one a scene's JSX called.) The runtime reads that tree
 straight off the JS objects (`js_runtime/jsx.nim`) into the node tree pixie
 draws from (`SvgNode`, FrameOS/pixie): no markup is built in JS and none is
 parsed in Nim. A UI goes through the layout (`ui/layout.nim`, with
@@ -225,6 +230,119 @@ render's JavaScript is 3 to 12 ms (`docs/perf-todo.md`; how much depends
 on where the image's code landed in the 16 KB instruction cache,
 `docs/esp32-memory.md`).
 
+## The retained tree (experimental)
+
+*2026.12.3+. Switched on per app, off by default: not in the scene guide or
+`appTypeDeclarations.ts` until it carries every sample
+(`docs/greenfield.md` step 4.2 and 4.3).*
+
+An app whose `config.json` says `"jsx": "tree"` keeps the tree it rendered.
+Its components are React's:
+
+```tsx
+function Tile({ name }) {
+  const [on, setOn] = useState(false)      // this Tile's own, kept between renders
+  return <div className={on ? 'bg-amber-300' : 'bg-white/10'} onClick={() => setOn(!on)}>{name}</div>
+}
+export const get = () => <div className="grid grid-cols-2">{devices.map((d) => <Tile key={d} name={d} />)}</div>
+```
+
+- **A component is an element.** The factory leaves `<Tile />` as
+  `{type: Tile, props}` and the tree runs it where it stands, after `get()`
+  has returned, a parent before what it returns. `get()` is the tree's root
+  component: hooks work in it too.
+- **Hooks**, globals, with React's rules (the same ones in the same order at
+  every run): `useState` (a value or a function that makes it; the setter
+  takes a value or `(previous) => next`, and setting what it holds already
+  does nothing), `useReducer(reducer, initial, init?)`, `useMemo(make, deps)`,
+  `useCallback(fn, deps)`, `useRef(initial)`. No `useEffect` yet: what a
+  component starts (a timer, a fetch) it starts in a handler or in `init()`.
+- **What runs again.** A component whose state was set, or that read a
+  `signal()` that was set (any component, `memo()` or not), runs again
+  alone, with the props it has. A component its parent made a new element
+  for runs again with them, as in React, and `memo(Component)` is the
+  comparison: equal props, and it does not run. A handler that set states
+  and signals and nothing else gets a render of the marked components and no
+  `get()`; anything else is a whole `get()`, as in "Signals" above, with the
+  same rule for the app. A state set where no handler runs (a timer, a
+  fetch's answer, `onEvent`) asks for that render itself.
+- **Children are matched** by `key` among their siblings, else by their
+  place and type, so a row that moved keeps its state and its nodes, and
+  another component in the same place starts with none.
+- **State lives with the interpreter.** A frame that sleeps between renders
+  starts every interpreter again at each one, and an ESP32 short of memory
+  lets idle ones go: a component's state starts over then, as an app's
+  module variables do. What must last longer is `app.state` or
+  `frameos.remember`, as before.
+
+How it works (`js_runtime/jsx_native.nim`, in C, beside `memo()` and the
+signals' records; `js_runtime/jsx.nim` `treeSync`):
+
+- The tree is fibers, one per element, text, component and nested array,
+  owned by an object on the app's entry in its context, so it goes with the
+  interpreter. Reading what `get()` returned into it compares each element
+  with the one that stood there: **the same props object is the same
+  subtree** and nothing under it is looked at (a `memo()`'d component's
+  element, an element kept in a variable); else the props are compared one
+  by one, and two functions are always the same, because **a handler is
+  found through its element** when it is called (the node says which
+  element and which of its functions), so a new arrow function at every
+  render changes no node.
+- A component is run with the tree's record of it current: its hooks are
+  slots of that record, and a signal it reads subscribes the record, the one
+  the classic `memo()` makes for a call. A set marks the record and the way
+  up to it; the next render runs what is marked, top down, until nothing is
+  (eight rounds at most: a component that sets its own state at every run
+  is left as it is).
+- **Only what changed gets a new node.** Each element's `SvgNode` is kept by
+  its fiber; a fiber the reading marked, and the ones above it, are read
+  again, and one that says what its node said keeps the node. Every other
+  node is the same object, which the layout (`sameTree`), pixie's kept parse
+  and the damage take for unchanged without comparing. The layout, the SVG
+  it emits and the rasterizer are the ones every UI has: a UI is still an
+  SVG.
+- A node says what its element's props say. What it shows beyond them is
+  marked: an element that names a picture by its ref is read at every render
+  (the app's table of pictures can change under the same ref:
+  `FosVolatile`), and a theme's `look` reads every node again when the
+  layout's theme is another (`JsxMemo.themed`).
+- Scene code is untrusted, and props, keys and components run it where the
+  tree reads them: a tree being read is not read again from inside, a
+  reading that threw starts the tree over at the next whole render (the
+  node fails as a throwing `get()` does), a component that left has no
+  hooks before its signals are told, and a setter kept past its component
+  sets nothing. As many elements and as deep as the walker reads (20,000,
+  64).
+- **Where no tree keeps it**, a component runs where it is written and a
+  hook is its first state: an `<svg>` an app returns and `frameos.draw` (a
+  drawing is read and let go), an app's own tests (they call `get()` and
+  look at what it returns), an app without the switch.
+
+What it costs and what it gives (2026-12-08; the tables are in
+`docs/greenfield.md` step 4): **+10,176 B** on the generic ESP32-S3 image,
+of which the tree in C is 5.6 KB, the reader's second way in 1.9 KB and the
+app runtime's share 2.4 KB; about 4.9 KB of the classic `memo()` slots and
+splices go when the tree carries every sample. On the SenseCAP a 10 × 10
+grid of cells a tap toggles renders in 50 ms with `useState` in each cell
+(50.5 ms as `memo()` and signals, 115.5 ms as plain components and a whole
+`get()`), and the plain one with only the switch in 83 ms: its walk and
+layout see what stayed (31 → 1.8 ms, 20.2 → 9.7 ms), and its `get()` is
+slower (20.4 → 35.3 ms), because reading a hundred components into the tree
+costs more than running them where they are written. The samples that are
+`memo()` and signals already gain nothing from it (Home, 72 → 74 ms). With
+the trees of a desktop and three scenes kept, 22 to 36 KB less PSRAM was
+free. The ux-bench draws the same
+pictures with the tree off and with it forced on for every app (four
+panels, 3014 pictures that two runs of main agree on).
+
+Not there yet: `useEffect`, context, refs to nodes; relayout boundaries (the
+layout still builds from the root and takes back what `sameTree` knows,
+"Repainting what changed"); no sample has the switch. The host tests are
+`js_runtime/tests/test_jsx_tree.nim`, and every test that draws JSX is run
+with the tree forced on for every app (`FRAMEOS_JSX_TREE=1`): they pass but
+for the four in `test_jsx_events.nim` that count when the classic `memo()`
+ran a component, which in a tree is after `get()` returned.
+
 ## What it costs
 
 Flash on the generic ESP32-S3 image, measured against the build before it
@@ -253,6 +371,32 @@ Select boxes added about +2.9 KB (2026-11-04): the layout 2.7 KB, the events
 closed select is laid out as a box with two children, and its list is an
 ordinary tree of classes built on the fly, as the keyboard is; a scene that
 shows no select pays only the code.
+
+Letters with a line around them (`stroke-2 stroke-black`) added +1.1 KB
+(2026-12-08: the esp32-s3 OTA image 3,453,792 to 3,454,928 bytes, +1.4 KB on
+the S31): two fields and a case in the class reader, one more node per
+outlined letter in the layout, and the loop in pixie's SVG renderer that
+fills such a node around its place. The inherited text style is 8 bytes
+larger in every node of a UI.
+
+`frameos.measure` (the size a block of JSX comes to in a width) added
++0.9 KB (2026-12-08: 3,455,872 against 3,454,928): a build and a layout
+the layer already had, called without a picture, and the native that reads
+the JSX for it.
+
+A picture in a box of the canvas (`box` beside a `fit`) added +1.6 KB
+(2026-12-08: 3,457,488 against 3,455,872, +1.4 KB on the S31): 1.2 KB in
+the JS runtime, which is taking the canvas and offering a view of it
+(`offerBox`), reading the box off the options, and the branches in the two
+picture paths; the rest is calls elsewhere that the shift made long. No
+native, class or element is new.
+
+A view that moves over a photo (`frameos.placeImage`, and `whole` on a kept
+asset picture) added +1.5 KB (2026-12-08: 3,458,976 against 3,457,488,
++1.6 KB on the S31): the native that reads the eight numbers and draws with
+the resampler Zoom & pan already had in the image, its line in the prelude,
+and the branch that decodes a kept picture whole. The `"files"` storage and
+the canvas a host makes when none is offered are not in the image.
 
 ## Elements
 
@@ -374,6 +518,136 @@ export function get(app) {
   - An interpreter without pictures needs 2 MB after a decode
     (`utils/memory.nim`).
 
+### A photo that is the picture
+
+An app whose picture is a photo returns the photo, not a UI around it: the
+download is decoded straight into the canvas where a runtime does that (an
+ESP32), and nothing the size of the panel is held beside it. What draws the
+picture places it (an image node's `placement`), unless the app says how:
+
+```tsx
+export function get(app) {
+  const photo = frameos.fetchImage(url, { fit: 'cover' })
+  if (!photo.image) throw new Error(photo.error)
+  if (app.state.showCaption) {
+    frameos.draw(photo.image,
+      <div className="w-full h-full flex flex-col justify-end">
+        <div className="bg-black/60 text-white p-3 truncate">{caption}</div>
+      </div>)
+  }
+  return photo.image
+}
+```
+
+- **`fit`** on a picture that is not kept (`fetchImage`, `loadAssetImage`)
+  is the app placing it in the canvas it is drawn on, in the consumer's
+  stead: `cover`, `contain` (the scene's background beside it), `stretch`,
+  or `center` (its own size, in the middle; a picture larger than the
+  canvas is decoded no larger than covers it, as every picture a JS app
+  fetches for a centered consumer is). A scene that is one app
+  (`docs/scene-apps.md`) has no image node to say it, and without a `fit`
+  its picture is stretched. Cover, contain and stretch are the decoder's
+  own fits: an ESP32 decodes into the canvas under them, and a host, which
+  decodes at the picture's size, draws it into the canvas the same way
+  (`fetchImageJson`, `assetFileImage` in `app_runtime.nim`). The picture the
+  app gets back is the canvas's size then.
+- **`frameos.draw(photo.image, content)`** draws over that picture before
+  the app returns it, as it draws into a canvas: where the photo is, which
+  on an ESP32 is the canvas itself, so a caption costs no second picture.
+  Only into a picture of this render that is not kept. JSX in a `<div>` is
+  a UI, laid out over the whole picture at the app's scale and drawn once
+  (its handlers and `hover:` classes do nothing: nothing of it is kept);
+  anything else is SVG in the picture's pixels, as for a canvas.
+- **`box: [x, y, width, height]`** beside a `fit` puts the picture in that
+  rectangle of the canvas, in the app's pixels, instead of the whole of it:
+  a photo beside a page, a comic over its title text.
+
+  ```tsx
+  const photo = frameos.fetchImage(url, { fit: 'cover', box: [0, 0, W / 2, H] })
+  const page = (
+    <div className="w-full h-full flex justify-end">
+      <div className={`w-[${W / 2}px] bg-white p-4`}>{words}</div>
+    </div>
+  )
+  if (!photo.image) return page
+  frameos.draw(photo.image, page)
+  return photo.image
+  ```
+
+  The app takes the canvas (its background painted), the picture is decoded
+  into a view of it where a runtime decodes into a target, placed in it
+  otherwise, and the canvas is what comes back as `image`: so
+  `frameos.draw(image, <div>)` is laid out over all of it and the app
+  returns it, as with a photo that fills it. A second picture with a box of
+  its own in the same call of `get()` goes on the same canvas
+  (`JsAppRuntime.boxCanvas`, `offerBox`). A picture that does not come
+  leaves `image` null and the canvas the consumer's, so the app returns its
+  page as JSX. The box is as tall and wide as the picture should show: with
+  `contain` in a box of the picture's own shape nothing is left bare. On a
+  host a placed picture is blended into the canvas as an image node blends
+  it (`PlacedBlend`), so an edge that shares a pixel with the background is
+  a mix of the two; an ESP32 places by whole pixels. The frame's automatic
+  fit into its panel's range is the consumer's and takes the canvas as one,
+  the picture and what is drawn around it, as for any app that returns its
+  canvas; a color profile the app gave the picture (`colors`, an asset's
+  sidecar) stands, and the fit leaves that canvas alone. XKCD, Split agenda
+  and Story, Word and Tarot of the day are the samples.
+- **With no canvas offered** (the planner off, which is how
+  `test_repo_scenes_differential.nim` holds every sample to the same pixels
+  either way: docs/value-pipeline.md, principle 4) a host places the app's
+  picture in one of the canvas's size, clear around it, and the consumer
+  draws that over the canvas (`unofferedCanvas`): a `fit`, a `box`,
+  `placeImage` and what `frameos.draw` puts over them come out the same. A
+  device has no room for a second picture of its panel's size: there the
+  offer is all there is, and without one the consumer places what it gets.
+- **A photo held across renders** is the `<img>` of the section above
+  instead, with `object-cover` or `object-contain`: the gallery scenes hold
+  theirs for the scene's interval on a frame that stays awake and decode
+  each render's into the canvas on an ESP32 (`app.frame.embedded`). Split
+  agenda does both: its photo is an `<img>` held fifteen minutes on a host,
+  and a `box` of the canvas on an ESP32.
+
+- **A view that moves over a photo** (a slow zoom, a pan) is
+  `frameos.placeImage(photo, { part, box })`: the rectangle `part` of a
+  picture the app holds, in the picture's pixels, resampled over the canvas
+  or a `box` of it, and the canvas back as with a boxed fetch.
+
+  ```tsx
+  let photo = null // goes with the interpreter: loaded again when it is null
+
+  export function get(app, context) {
+    const W = context.imageWidth, H = context.imageHeight, scale = app.frame.scale || 1
+    // Whole, in its own shape, as small as still covers the canvas at the closest zoom.
+    photo ??= frameos.loadAssetImage('photos/one.jpg', { keep: true, whole: true, width: W * scale * 1.5, height: H * scale * 1.5 })
+    const zoom = 1 + 0.5 * ((Date.now() / 60000) % 1)
+    const w = Math.min(photo.width, (photo.height * W) / H) / zoom
+    const h = (w * H) / W
+    return frameos.placeImage(photo, { part: [(photo.width - w) / 2, (photo.height - h) / 2, w, h] })
+  }
+  ```
+
+  It is `drawRectBilinear` (`utils/resample.nim`), what the Zoom & pan app
+  draws with: bilinear in fixed point straight into the canvas, any format
+  to any format (an RGB565 panel buffer included), the rows on both cores of
+  an ESP32, nothing allocated but two rows of scratch. An `<img>` given a
+  new place every frame draws the same picture through `drawResampled`
+  (below), which is exact where a picture is drawn smaller and three times
+  the time: right for a UI, wrong for a frame rate. `whole` on a kept
+  picture with a size is the picture in its own shape, the smallest that
+  still covers the size (a JPEG scaled as it decodes, never enlarged), where
+  a size alone crops it to the size: what a view is cut from, as Zoom & pan
+  asked Local Image for. The numbers are read where they lie (no JSON), and
+  ones that are no numbers are 0. The Slideshow with motion sample.
+
+A QR code is no picture: `frameos.qr(text)` is its modules as one SVG path
+(`{ size, path }`, null for a text too long), drawn in an `<svg>` whose
+viewBox leaves a quiet zone, `-2 -2 size+4 size+4`, on a light ground. The
+rasterizer is exact where a module is a whole number of the panel's pixels,
+and soft between: size the `<svg>` `n * (size + 4) / app.frame.scale` px a
+side (the Emergency card sample's `Qr` does, with one module of quiet zone
+inside a white square). The native hands the path over as text,
+`"<size> <path>"`, and the prelude splits it: no image, no JSON.
+
 ### A picture at another size
 
 An `<img>` drawn larger or smaller than its picture (any picture: a kept one,
@@ -466,6 +740,113 @@ export function get(app) {
   record is the seed and the step, and a fresh canvas gets the steps so far
   in at most 120 copies. A list of SVG elements that grows each frame would
   be parsed whole every render instead.
+
+### The canvas of the render
+
+A `get()` can paint its picture itself, into the canvas the frame is about
+to show, with the calls the built-in apps are made of (FrameOS 2026.12.3+):
+
+```ts
+export function get(app) {
+  const canvas = frameos.canvas() // no key: the canvas of this render
+  const [photo, caption] = frameos.splitBox({ rows: 2, heightRatios: '4 1', gap: 8, margin: 8 })
+  frameos.fetchImage(app.config.url, { fit: 'cover', box: photo })
+  frameos.clear(canvas, { color: '#101010', box: caption })
+  frameos.text(canvas, { text: app.state.title, box: caption, fontSize: 24 })
+  return canvas
+}
+```
+
+- **`frameos.canvas()`** is the canvas of this render with the scene's
+  background in it (`appCanvas`, the canvas a `box` is a rectangle of). It
+  is not kept and has no key: every render starts from the background.
+  `null` where nothing is being drawn (an event, `init()`).
+- **A box** is `[x, y, width, height]` in the app's pixels (the panel's
+  divided by the render scale in a `.tsx` or `.jsx` app, the panel's own in
+  any other), cut to the canvas. Every call below takes one as its `box`
+  option, and draws over the whole canvas without. A canvas of the app's own
+  (`frameos.canvas(key, …)`) takes the same calls, a box there in that
+  canvas's pixels.
+- **One shape for every call**: what is drawn into comes first (the
+  target: the canvas of this render, a canvas or a picture of the app's
+  own), then one options object. The words are the same everywhere: `box`
+  the rectangle, `fit` the placement (`"cover"`, `"contain"`, …, as
+  fetchImage's), `autoFit` the frame's fit into the panel's colors,
+  `color`, `opacity`. The calls are one native (`jsPaint` in
+  `js_runtime/app_runtime.nim`, the options read where they lie), so a call
+  added here is a case there and a reader of the same words.
+- **`frameos.text(target, { text, box, … })`** is the Text app's own code
+  (`utils/text.nim` `drawTextIn`, which is that app's `run`): `position` and
+  `vAlign` inside `padding`, `fontSize`, `fontColor`, `font`, a line around
+  the letters (`borderColor`, `borderWidth`), `offsetX` / `offsetY`,
+  `overflow: "fit-bounds"` (made smaller until it fits, the default) or
+  `"visible"`, `richText: "basic-caret"` for `^(32,#ff0000)` marks. Its
+  sizes (the font, the padding, the line, the offsets) are multiplied by
+  the frame's render scale, as the Text app's are: the app's pixels in a
+  `.tsx` app, and in an `app.ts`, whose boxes are the panel's pixels, text
+  that is as large on a dense panel as on any other. Whole on a round panel
+  it keeps inside the circle. The layout of a text is kept while the text, its options and its
+  room stay the same (16 of them), so a clock that changes once a minute
+  sets its text once a minute.
+- **`frameos.splitBox({ box, rows, columns, gap, margin, widthRatios,
+  heightRatios })`** answers the cells of a grid, row by row, as the Split app cuts
+  them (`utils/split_cells.nim`): each a whole number of the panel's pixels,
+  the last of a row or column what is left, `gap` and `margin` multiplied by
+  the render scale as text's sizes are. It draws nothing: a cell is the
+  `box` of what goes there, and of a grid inside it.
+- **`frameos.draw(target, content, { box, autoFit })`** draws SVG (JSX or
+  markup) in the box as it would be drawn in a picture of that size, over
+  what is there; `frameos.clear(target, { color, box })` fills it
+  (`clear(target, color)` as before).
+- **A picture goes in with a `box`**: `fetchImage` and `loadAssetImage`
+  decode into it, `placeImage` resamples a kept picture into it.
+- **`frameos.placeImage(target, picture, { fit, offsetX, offsetY, blend,
+  box, part, autoFit })`** places a picture as the Render Image app does, by that app's
+  own code (`utils/place_image.nim`): `cover`, `contain`, `stretch`,
+  `center`, a corner or a side, `tiled`; moved by the offsets, in the
+  panel's pixels; under a blend mode (`multiply`, `screen`, `mask`,
+  `inverse-mask`, … the app's list); fitted into the panel's colors where it
+  landed, unless `autoFit: false`. The target is a picture of the app's own,
+  or null for the canvas of this render; it is what comes back. Without a
+  `fit`, the rectangle `part` of the picture is stretched over the box (a
+  view that moves over a photo).
+- **`frameos.picture({ width, height, color, opacity })`** is a picture of this
+  render of the app's own, as the New image app makes one
+  (`utils/image.nim` `filledImage`): the panel's pixels, the canvas's size
+  without one, clear without a color. One that render memory has no room
+  for is made smaller, in its proportions (a decode is held to a third of
+  that memory, a picture nothing is decoded into to all of it: held to the
+  third, one the size of the canvas came out smaller on an 8 MB board and
+  was drawn stretched, 1.4 s a render). Every call above draws into it (a
+  `box` there in the app's pixels, text at the render scale, as in the
+  canvas), and it is placed with `placeImage` or returned. It is gone with
+  the render: what stays between renders is a canvas with a key.
+  `frameos.copyImage(picture, { rotate, opacity })` is a copy of a picture
+  turned about its middle (the Rotate image app's `rotatedImage`) and made
+  clearer; `frameos.fade(target, { opacity, box })` makes what is in a
+  target or a box of it clearer in place (the Opacity app's).
+- **`frameos.text(options)`**, with no target, is the Text app asked for its
+  value (`utils/text.nim` `textPicture`): the text set as it would be in a
+  room as large as `box` (the canvas without one), in a picture of its own
+  cropped to its letters and the line around them.
+- **What is returned.** The canvas, when everything was painted. Or JSX: an
+  app that took the canvas and returns a UI gets the UI drawn *over* what it
+  painted, handlers, `<Scene>`s and all, so a photo and a caption can sit
+  under buttons. That render is not a damage repaint (the UI's last tree
+  says nothing about pixels the app painted): keep it for pictures that
+  change whole.
+- **The frame's automatic fit** into its panel's colors
+  (`colors.autoFit`) is the app's to place once it takes the canvas
+  (`ExecutionContext.fitByApp`): a picture is fitted in its box as it is
+  placed (`fitPlaced`: a boxed fetch, `placeImage`, and `frameos.draw` with
+  `autoFit: true` for an SVG that is a picture), and text, fills and plain
+  drawing are left as drawn, as a graph's nodes left them. An app that
+  returns one whole picture, or a UI, without `frameos.canvas()` is fitted
+  whole as before.
+- **Why not JSX.** Nothing is laid out, no SVG tree is built and nothing is
+  rasterized from one: a text is typeset and filled, a fill is a fill, which
+  on an ESP32 is most of a render's time. JSX is for what a finger presses and for what is laid out with
+  other things; a label, a caption, a clock or a grid of pictures is this.
 
 ## Layout
 
@@ -623,7 +1004,8 @@ Handwriting notes, which grew themselves, while the setting moved only some).
   `uppercase`, `lowercase`, `capitalize`, `text-{left,center,right}`,
   `leading-{none,tight,snug,normal,relaxed,loose}`, `leading-6`,
   `leading-[1.2]`, `whitespace-nowrap`, `truncate`, `line-clamp-N` (both end
-  in an ellipsis).
+  in an ellipsis), `stroke-N` / `stroke-[3px]` with `stroke-<color>` (a line
+  around the letters, [Text and fonts](#text-and-fonts)).
 - **Overflow**: `overflow-{hidden,clip,auto,scroll,visible}` and per axis
   (`overflow-y-auto`, `overflow-x-hidden`).
 - **Variants**: `sm:`, `md:`, `lg:`, `xl:`, `2xl:` test the image's width
@@ -1517,6 +1899,42 @@ element's, kept at the size drawn in pixie's colour glyph cache
 (docs/esp32-fonts.md "Emoji"); its advance is in the layout and in
 `frameos.measureText`. SVG `<text>` does the same. White space collapses as in
 HTML; lines wrap at spaces.
+
+**Content that has to fit**: nothing in the layout shrinks text to its box
+(`render/text`'s `overflow: fit-bounds`). An app measures and decides:
+`frameos.measure(<div className="text-[40px]">...</div>, { width })` is the
+size that block comes to when it is laid out that wide, `{ width, height }`,
+its own width where its classes say one and as tall as what is in it: text
+of several sizes that wraps, a card, a list. Nothing is drawn and nothing of
+it kept (its handlers are nothing, as in `frameos.draw`). The app makes it
+smaller until `height` fits, a loop of a few measures (the Split screen
+sample's rich text: down in steps, then back up between the last two). It
+is `measureUi` in `ui/layout.nim`, the layout's own build and layout of
+that tree and no more; `frameos.measureText` stays what a list of plain
+lines asks, many at once.
+
+**Letters with a line around them**: `stroke-2 stroke-black` on an element
+(or one above it: both are inherited, like the text's color) outlines its
+letters, 2 px wide and black, outside them: the line never eats into a
+letter, and no letter's line is over another letter. It is what makes text
+readable over a photo without a band behind it (the Message board, Haiku of
+the hour and Bird field journal samples). Tailwind's names, where they are
+an SVG shape's stroke; here they are the text's too, and both are needed: a
+width with no color, or a color with no width, draws none. The width is a
+whole number of pixels up to 8 (`stroke-[3px]` too), in the layout's pixels.
+The line is no stroke: under all the fills, each letter has one more node
+with its glyph and the line's color, which pixie fills at whole pixels
+around the letter's place and not at it, a ring of eight copies for every
+two of the panel's pixels of width (`SvgNode.stamp`, set by `emitOutline`
+in `ui/layout.nim`: at a render scale of 2, `stroke-2` is four pixels and
+two rings). Whole pixels, so every copy is the mask the glyph cache
+holds for the letter itself, and there is no scratch picture: the Text
+app's outline grows the text's coverage in one, which a caption across a
+13.3" panel had no room for on an 8 MB board (2026-11-27). An outlined
+letter is two nodes whatever the width, and 9 fills at 1 or 2 px, 17 at 3
+or 4: it is for a caption or a headline, not a page of text. Such a node
+never counts as moved when a box scrolls (pixie's `movedAs`): it is drawn
+again.
 
 ### The glyph cache
 

@@ -38,13 +38,9 @@ when defined(frameosEmbedded) or defined(frameosWasm):
   proc closeVideos(runtime: JsAppRuntime) {.raises: [].} = discard
 
 else:
-  proc videoArg(ctx: ptr JSContext, argJson: JSValue): JsonNode =
-    try:
-      result = parseJsonBounded(toNimString(ctx, argJson))
-    except CatchableError:
-      result = newJObject()
-    if result.kind != JObject:
-      result = newJObject()
+  proc videoArg(ctx: ptr JSContext, arg: JSValue): JsonNode =
+    ## The call's options, read off the object the prelude passes.
+    optionsArg(ctx, arg)
 
   proc videoHeaders(arg: JsonNode): seq[(string, string)] =
     let headers = arg{"headers"}
@@ -224,8 +220,12 @@ else:
     runtime.videoJson(video)
 
   proc videoStillJson(e: JsAppEvalEnv, arg: JsonNode): JsonNode =
-    ## `frameos.videoFrame(src, {at, width, height, fit, keep})`: one frame as
-    ## an image ref, `at` seconds in (the start by default).
+    ## `frameos.videoFrame(src, {at, width, height, fit, keep, timeout, whole})`:
+    ## one frame as an image ref, `at` seconds in (the start by default),
+    ## waited for `timeout` seconds at most. `whole`: at the video's own
+    ## size, not scaled or cut to a box (what the RTSP snapshot node
+    ## answered); `width` and `height` then only bound the decode of a frame
+    ## far bigger than them, as a photo's are bounded.
     var error = ""
     let source = videoSourceFor(e, arg, error)
     if error.len > 0:
@@ -237,8 +237,21 @@ else:
       height = arg{"height"}.getInt(if context.hasImage and not context.image.isNil: context.image.height
         else: frameos_apps.renderHeight(e.owner.frameConfig))
       like = if arg{"keep"}.getBool(false): pictureFormatLike(context) else: nil
-      image = videoStill(source, shownName(arg{"src"}.getStr()), max(arg{"at"}.getFloat(0), 0),
-        width, height, parseFit(arg{"fit"}.getStr(), vfCover), like, error)
+      shown = shownName(arg{"src"}.getStr())
+      at = max(arg{"at"}.getFloat(0), 0)
+      wait = stillWaitMs(arg{"timeout"}.getFloat(0))
+    var image: Image
+    if arg{"whole"}.getBool(false):
+      var file = videoStillFile(source, shown, at, error, wait)
+      if file.len > 0:
+        try:
+          image = decodeImageWithDisplayBounds(file,
+            maxEdge = max(DisplayDecodeMaxEdge, max(width, height)),
+            maxPixels = max(DisplayDecodeMaxPixels, width * height))
+        except CatchableError:
+          error = "the frame could not be read"
+    else:
+      image = videoStill(source, shown, at, width, height, parseFit(arg{"fit"}.getStr(), vfCover), like, error, wait)
     if image.isNil:
       return %*{"image": nil, "error": error}
     let reference =

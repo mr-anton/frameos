@@ -10,6 +10,7 @@ import frameos/utils/asset_colors
 import frameos/utils/dither
 import frameos/utils/http_client
 import frameos/utils/memory
+import frameos/utils/qr
 import frameos/values
 
 proc testConfig(): FrameConfig =
@@ -164,6 +165,102 @@ suite "js app runtime":
     check imageValue.kind == fkImage
     check imageValue.asImage().width == 3
     check imageValue.asImage().height == 2
+
+  test "frameos.measure is the size a JSX block comes to in a width, and draws nothing":
+    let config = testConfig()
+    let scene = FrameScene(id: "tests/js-measure".SceneId, frameConfig: config, state: %*{}, logger: testLogger(config))
+    let owner = AppRoot(nodeId: 7.NodeId, nodeName: "jsMeasure", scene: scene, frameConfig: config)
+    let context = ExecutionContext(scene: scene, event: "render", payload: %*{}, hasImage: false, loopIndex: 0, loopKey: ".", nextSleep: -1)
+    let runtime = newJsAppRuntime(
+      category = "data",
+      outputType = "text",
+      sourceName = "app.tsx",
+      source = """
+        const words = (size) => <div className={`text-[${size}px] leading-[1.25]`}>
+          <span className={`text-[${size * 2}px] text-[#ffff00]`}>Batman </span>is not here, and neither is anybody else
+        </div>
+        export const get = (app) => {
+          const sizes = (o) => o.width + "x" + o.height
+          const answers = [
+            // One line of 20 px letters in a wide box: its big word's line.
+            sizes(frameos.measure(words(20), { width: 2000 })),
+            // The same in a narrow box wraps, and is taller for it.
+            sizes(frameos.measure(words(20), { width: 200 })),
+            // Smaller letters, less tall.
+            sizes(frameos.measure(words(10), { width: 200 })),
+            // A width of its own, padding and a fixed height.
+            sizes(frameos.measure(<div className="w-[120px] h-[40px] p-[10px]">x</div>, { width: 500 })),
+            sizes(frameos.measure(<div className="p-[10px] text-[20px] leading-[30px]">x</div>, { width: 500 })),
+            // Made smaller until it fits, as an app does.
+            (() => {
+              let size = 40
+              while (size > 6 && frameos.measure(words(size), { width: 200 }).height > 100) size -= 1
+              return String(size)
+            })(),
+            // No JSX, no size.
+            sizes(frameos.measure(null, { width: 200 })),
+          ]
+          return answers.join("|")
+        }"""
+    )
+    let answers = runtime.get(owner, %*{}, context).asString().split('|')
+    proc size(i: int): (int, int) =
+      let parts = answers[i].split('x')
+      (parseInt(parts[0]), parseInt(parts[1]))
+    check answers.len == 7
+    check size(0)[0] == 2000
+    check size(0)[1] >= 40 and size(0)[1] <= 56 # one line, as tall as its 40 px word's
+    check size(1)[0] == 200
+    check size(1)[1] > size(0)[1] * 2
+    check size(2)[1] < size(1)[1] div 2 + 10 and size(2)[1] >= 25
+    check size(3) == (120, 40)
+    check size(4) == (500, 50)
+    # The largest size whose text is 100 px tall or less in 200 px.
+    let fitted = parseInt(answers[5])
+    check fitted > 6 and fitted < 40
+    check size(6) == (0, 0)
+
+  test "frameos.qr is the text's QR code as one path, and null for a text too long":
+    let config = testConfig()
+    let logger = testLogger(config)
+    let scene = FrameScene(id: "tests/js-qr".SceneId, frameConfig: config, state: %*{}, logger: logger)
+    let owner = AppRoot(nodeId: 8.NodeId, nodeName: "jsQr", scene: scene, frameConfig: config)
+    let context = ExecutionContext(scene: scene, event: "render", payload: %*{}, hasImage: false, loopIndex: 0, loopKey: ".", nextSleep: -1)
+    let runtime = newJsAppRuntime(
+      category = "data",
+      outputType = "text",
+      source = """export const get = (app) => {
+          const code = frameos.qr(app.config.text)
+          return code ? code.size + "|" + code.path : "null"
+        }"""
+    )
+    for text in ["tel:+3212345678", "https://frameos.net/", "12345", ""]:
+      let answer = runtime.get(owner, %*{"text": text}, context).asString().split('|')
+      let qr = qrEncode(text)
+      check answer.len == 2
+      check answer[0] == $qr.size
+      # Every rectangle of the path is a run of dark modules in one row, and
+      # together they are every dark module.
+      var dark = newSeq[bool](qr.size * qr.size)
+      for run in answer[1].split('z'):
+        if run.len == 0: continue
+        check run[0] == 'M'
+        let
+          head = run[1 .. ^1].split('h')
+          at = head[0].split(' ')
+          x = parseInt(at[0])
+          y = parseInt(at[1])
+          width = parseInt(head[1].split('v')[0])
+        check head[2] == "-" & $width
+        for i in x ..< x + width:
+          check not dark[y * qr.size + i]
+          dark[y * qr.size + i] = true
+      for y in 0 ..< qr.size:
+        for x in 0 ..< qr.size:
+          if dark[y * qr.size + x] != qr[x, y]:
+            checkpoint(text & " at " & $x & "," & $y)
+            check dark[y * qr.size + x] == qr[x, y]
+    check runtime.get(owner, %*{"text": repeat("x", 4000)}, context).asString() == "null"
 
   test "the snapshot harness's pinned clock is a JS app's Date.now()":
     # e2e/makesnapshots.py pins it so a clock renders the same picture on
@@ -536,6 +633,122 @@ suite "js app runtime":
     check payload["debug"].getBool() == true
     check payload["embedded"].getBool() == false
 
+  test "app.config, app.state and app.frame are frozen objects, made again only when what they show moves":
+    # docs/greenfield.md step 2.1: a read is a property read, not a call into
+    # the runtime, and the object stays the same until what it shows moves.
+    let config = testConfig()
+    let logger = testLogger(config)
+    let scene = FrameScene(id: "tests/js-app-views".SceneId, frameConfig: config, state: %*{"n": 1}, logger: logger)
+    let owner = AppRoot(nodeId: 13.NodeId, nodeName: "jsViews", scene: scene, frameConfig: config)
+    let context = ExecutionContext(scene: scene, event: "render", payload: %*{"x": 1}, hasImage: false,
+      loopIndex: 0, loopKey: ".", nextSleep: -1)
+    let runtime = newJsAppRuntime(
+      category = "data",
+      outputType = "json",
+      source = """let last = {}
+        export function get(app, context) {
+          const same = { config: last.config === app.config, state: last.state === app.state, frame: last.frame === app.frame,
+            context: last.context === context }
+          let wrote = false
+          try { context.event = "x" } catch (e) { wrote = e instanceof TypeError }
+          let threw = false
+          try { app.state.other = 1 } catch (e) { threw = e instanceof TypeError }
+          const list = app.config.list
+          list.push(4)
+          if (app.state.seen !== app.state.n) frameos.setState("seen", app.state.n)
+          if (!app.state.box) frameos.setState("box", { a: [1] })
+          frameos.setNextSleep(3)
+          last = { config: app.config, state: app.state, frame: app.frame, context }
+          return {
+            same, threw, n: app.state.n, seen: app.state.seen, word: app.config.word,
+            frozen: Object.isFrozen(app.config) && Object.isFrozen(app.state) && Object.isFrozen(app.frame),
+            copies: list.length === 4 && app.config.list.length === 3 && app.config.list !== list,
+            box: app.state.box.a[0] === 1 && app.state.box !== app.state.box && Object.keys(app.state).join(","),
+            read: typeof Object.getOwnPropertyDescriptor(app.config, "list").get +
+              typeof Object.getOwnPropertyDescriptor(app.config, "word").get,
+            frameKeys: Object.keys(app.frame).join(","),
+            width: app.frame.width, payloadCopies: context.payload !== context.payload, x: context.payload.x,
+            sleep: context.nextSleep, keys: Object.keys(context).join(","), event: context.event, wrote,
+          }
+        }"""
+    )
+    let configJson = %*{"word": "a", "list": [1, 2, 3]}
+    var payload = runtime.get(owner, configJson, context).asJson()
+    check payload["threw"].getBool()
+    check payload["frozen"].getBool()
+    check payload["copies"].getBool() # an object read is a copy the app may change
+    # An object set in the call is read in it, a copy too, in the state's order.
+    check payload["box"].getStr() == "n,seen,box"
+    # Only an object or an array is a getter (converted when read): a plain
+    # value is the property itself.
+    check payload["read"].getStr() == "functionundefined"
+    # Every key up to sceneId is there on every frame; the scene list's only
+    # where the frame lists its scenes.
+    check payload["frameKeys"].getStr() == "width,height,rotate,assetsPath,storages,timeZone,debug,embedded,scale," &
+      "fast,paper,color,round,sceneName,systemScene,typing,fullScreen,wentBack,batteryPercent,wifiRssi," &
+      "accelerometer,tone,theme,eventMap,sceneId"
+    check payload["n"].getInt() == 1
+    check payload["seen"].getInt() == 1 # setState shows in the same call
+    check payload["word"].getStr() == "a"
+    check payload["width"].getInt() == 6
+    check payload["payloadCopies"].getBool()
+    check payload["x"].getInt() == 1
+    check payload["sleep"].getFloat() == 3.0 # setNextSleep shows in the same call
+    check payload["keys"].getStr() == "event,hasImage,payload,loopIndex,loopKey,nextSleep,round,repainting"
+    # Nothing moved (the state the last call set was shown in it): all stay.
+    payload = runtime.get(owner, configJson, context).asJson()
+    check payload["same"]["config"].getBool()
+    check payload["same"]["frame"].getBool()
+    check payload["same"]["state"].getBool()
+    # The context is one object the app keeps, its values the call's, which
+    # the app cannot change.
+    check payload["same"]["context"].getBool()
+    check payload["wrote"].getBool()
+    check payload["event"].getStr() == "render"
+    payload = runtime.get(owner, configJson, ExecutionContext(scene: scene, event: "button", payload: %*{"x": 1},
+      hasImage: false, loopIndex: 0, loopKey: ".", nextSleep: -1)).asJson()
+    check payload["same"]["context"].getBool()
+    check payload["event"].getStr() == "button"
+    # A value replaced is shown at the next call.
+    configJson["word"] = %"b"
+    scene.state["n"] = %2
+    config.width = 8
+    payload = runtime.get(owner, configJson, context).asJson()
+    check not payload["same"]["config"].getBool()
+    check not payload["same"]["state"].getBool()
+    check not payload["same"]["frame"].getBool()
+    check payload["word"].getStr() == "b"
+    check payload["n"].getInt() == 2
+    check payload["width"].getInt() == 8
+
+  test "what an app hands the runtime is read off its objects, as JSON.stringify would read it":
+    # docs/greenfield.md step 2.2: no JSON text between the prelude and the
+    # natives; a Date, a toJSON or a bigint read as stringify reads them.
+    let config = testConfig()
+    let logger = testLogger(config)
+    let scene = FrameScene(id: "tests/js-app-plain".SceneId, frameConfig: config, state: %*{}, logger: logger)
+    let owner = AppRoot(nodeId: 14.NodeId, nodeName: "jsPlain", scene: scene, frameConfig: config)
+    let context = ExecutionContext(scene: scene, event: "render", payload: %*{}, hasImage: false,
+      loopIndex: 0, loopKey: ".", nextSleep: -1)
+    let runtime = newJsAppRuntime(
+      category = "data",
+      outputType = "json",
+      source = """export function get() {
+          frameos.setState("plain", { a: 1, b: [true, null, undefined, () => 1], c: undefined, d: 1.5, e: "x\u0000y",
+            f: NaN, g: -0, h: 2 ** 53, nested: { deep: [{ k: "v" }] } })
+          frameos.setState("dated", { at: new Date(0), own: { toJSON: () => "mine" } })
+          frameos.setState("big", { n: 10n })
+          return { [String(1)]: 1, s: "t" }
+        }"""
+    )
+    let value = runtime.get(owner, %*{}, context).asJson()
+    check value == %*{"1": 1, "s": "t"}
+    check scene.state["plain"] == %*{"a": 1, "b": [true, nil, nil, nil], "d": 1.5, "e": "x\u0000y", "f": nil, "g": 0,
+      "h": 9007199254740992, "nested": {"deep": [{"k": "v"}]}}
+    check scene.state["plain"]["e"].getStr().len == 3
+    check scene.state["dated"] == %*{"at": "1970-01-01T00:00:00.000Z", "own": "mine"}
+    check scene.state["big"] == %*{"n": {"__bigint": "10"}}
+
   test "app.frame.eventMap is the frame's event map, undefined without one":
     # A layout labels the keys beside the glass by what the frame's map does
     # with them (the reTerminal layouts).
@@ -586,6 +799,29 @@ suite "js app runtime":
     let stackLogs = logged.filterIt("jsApp:error" in it{"event"}.getStr())
     check stackLogs.len == 1
     check "app.ts:3:" in stackLogs[0]{"stack"}.getStr()
+
+  test "an out of memory error that has no words of its own still says so":
+    # What QuickJS throws when the limit is reached with no room left for a
+    # string: an InternalError with no message and no stack. Which allocation
+    # is the one refused is a matter of bytes: a heap-budget test read
+    # "JavaScript error" the day the prelude left it 1,721 bytes (2026-12-10).
+    # One a script throws without a message is not one.
+    let config = testConfig()
+    for (code, oom) in [("throw Object.create(InternalError.prototype)", true), ("throw new InternalError()", false)]:
+      var logged: seq[JsonNode] = @[]
+      var logger = testLogger(config)
+      logger.log = proc(payload: JsonNode) =
+        logged.add(payload)
+      let scene = FrameScene(id: "tests/js-app-no-words".SceneId, frameConfig: config, state: %*{}, logger: logger)
+      let owner = AppRoot(nodeId: 17.NodeId, nodeName: "jsNoWords", scene: scene, frameConfig: config)
+      let context = ExecutionContext(scene: scene, event: "render", payload: %*{}, hasImage: false, loopIndex: 0, loopKey: ".", nextSleep: -1)
+      let runtime = newJsAppRuntime(category = "data", outputType = "text",
+        source = "export function get() { " & code & " }")
+      expect(JsAppError):
+        discard runtime.get(owner, %*{}, context)
+      let text = logged.mapIt($it).join(" ")
+      check text.contains("JS app get failed: out of memory") == oom
+      check text.contains("JS app get failed: JavaScript error") == not oom
 
   test "asset management bindings":
     let assetsDir = getTempDir() / "frameos-js-assets-test"

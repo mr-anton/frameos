@@ -1956,6 +1956,22 @@ proc emitColorGlyph(font: Font, rune: Rune, at: Vec2, x, y, opacity: float32,
   drawn.add node
   true
 
+proc outlined(n: UiNode): bool {.inline.} =
+  ## `stroke-2 stroke-black`: the element's letters have an outline.
+  n.text.stroke >= 0.5 and n.text.strokeColor.a > 0
+
+proc emitOutline(n: UiNode, path: Path, offset: Vec2, opacity: float32, drawn: var seq[SvgNode]) =
+  ## The line around a letter (`stroke-*`): the same path as a node of its
+  ## own, under every letter's fill, which pixie fills in the line's color
+  ## around its place and not at it (SvgNode.stamp: copies at whole pixels,
+  ## so a glyph's are the mask the glyph cache keeps for the letter itself).
+  ## Nothing is stroked and there is no scratch image: the Text app's outline
+  ## grows the text's coverage in one, which a caption across a 13.3" panel
+  ## had no room for on 8 MB.
+  let node = SvgNode(tag: "path", path: path, offset: offset, stamp: min(round(n.text.stroke), 8))
+  node.paint(n.text.strokeColor, opacity)
+  drawn.add node
+
 proc emitGlyphs(arrangement: Arrangement, n: UiNode, x, y, opacity: float32,
     drawn: var seq[SvgNode]): bool =
   ## The arrangement as glyph runs; false when it has what glyphs cannot
@@ -1963,6 +1979,11 @@ proc emitGlyphs(arrangement: Arrangement, n: UiNode, x, y, opacity: float32,
   for font in arrangement.fonts:
     if font.underline or font.strikethrough:
       return false
+  let outlined = n.outlined
+  var over: seq[SvgNode] # with an outline, the fills: over every letter's outline
+  template put(node: SvgNode) =
+    if outlined: over.add node
+    else: drawn.add node
   for spanIndex, (start, stop) in arrangement.spans:
     let
       font = arrangement.fonts[spanIndex]
@@ -1973,7 +1994,9 @@ proc emitGlyphs(arrangement: Arrangement, n: UiNode, x, y, opacity: float32,
       let rune = arrangement.runes[i]
       if rune.isWhiteSpace:
         continue
-      if rune.int32 >= 0x80 and emitColorGlyph(font, rune, arrangement.positions[i], x, y, opacity, drawn):
+      if rune.int32 >= 0x80 and (
+          if outlined: emitColorGlyph(font, rune, arrangement.positions[i], x, y, opacity, over)
+          else: emitColorGlyph(font, rune, arrangement.positions[i], x, y, opacity, drawn)):
         continue
       let path = glyphPath(font, rune)
       if path.isNil:
@@ -1983,7 +2006,9 @@ proc emitGlyphs(arrangement: Arrangement, n: UiNode, x, y, opacity: float32,
         offset = vec2(quarter(at.x + x), quarter(at.y + y))
         node = SvgNode(tag: "path", path: path, offset: offset)
       node.paint(color, opacity)
-      drawn.add node
+      if outlined:
+        n.emitOutline(path, offset, opacity, drawn)
+      put node
       if bold:
         # No bold face to draw it in (an ESP32 has one): the same outline
         # filled again a little to the right, the double strike of a
@@ -1991,7 +2016,8 @@ proc emitGlyphs(arrangement: Arrangement, n: UiNode, x, y, opacity: float32,
         # per join: over half the raster of a toggled card, 2026-11-07.)
         let second = SvgNode(tag: "path", path: path, offset: offset + vec2(strike, 0))
         second.paint(color, opacity)
-        drawn.add second
+        put second
+  drawn.add over
   true
 
 proc emitText(n: UiNode, x, y, w, opacity: float32, drawn: var seq[SvgNode]) =
@@ -2024,9 +2050,12 @@ proc emitText(n: UiNode, x, y, w, opacity: float32, drawn: var seq[SvgNode]) =
         if arrangement.runes[i].int32 >= 0x80:
           discard emitColorGlyph(arrangement.fonts[spanIndex], arrangement.runes[i],
             arrangement.positions[i], x + shift, y, opacity, drawn)
+  for path in paths:
+    path.transform(translate(vec2(x + shift, y)))
+    if n.outlined:
+      n.emitOutline(path, vec2(0, 0), opacity, drawn)
   for i, path in paths:
     let font = arrangement.fonts[i]
-    path.transform(translate(vec2(x + shift, y)))
     let node = SvgNode(tag: "path", path: path)
     node.paint(font.paint.color.rgba, opacity)
     drawn.add node
@@ -2603,6 +2632,27 @@ proc measureText*(texts: openArray[string], classes: string, width: float32): se
     n.runs.add SvgNode(tag: "&", text: if text.len == 0: " " else: text)
     n.styles.add style
     result.add n.arrange(width, style.align).layoutBounds().y
+  memo = kept
+
+proc measureUi*(root: SvgNode, width: float32): Vec2 =
+  ## `frameos.measure`: the size a UI's outermost element comes to when it is
+  ## given `width` (its own, where its classes say one) and is as tall as
+  ## what is in it. For content that has to fit a box: the app measures, and
+  ## makes it smaller.
+  let
+    kept = memo
+    asked = ui
+  memo = nil # no layout's type cache: this is no layout
+  var input: UiInput
+  ui = addr input
+  let top = root.build(initText(), width, 0, 0, 0, input, false, nil)
+  var w = top.box.w.resolve(width)
+  if w < 0: w = width
+  # A height of its own in pixels stands; a share of a room there is not
+  # (`h-full`) is as tall as what is in it.
+  let own = top.box.h.kind == lkPx
+  result = top.layout(w, if own: top.box.h.v else: 0, true, own)
+  ui = asked
   memo = kept
 
 proc fieldText*(memo: UiMemo, key: int): string =

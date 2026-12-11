@@ -40,8 +40,12 @@
 - **A scene is an app** (step 1): the rule is "A scene that is one app"
   below. Fields declared once (1.2) is not decided: a one-app scene's fields
   are the scene's, read as `app.state`. A new node kind is a cost the
-  decision of step 1.7 (the graph's runtime off the device, measured at
-  159 KB) has to carry.
+  decision of step 1.7 (the graph's runtime off the device) has to carry:
+  the apps-only build (`-d:frameosNoGraph`, `interpreter.GraphRuntime`) is
+  the image without it, 175 KB smaller, and `test_scene_app_only.nim` is
+  compiled so. What a scene that is one app runs through must compile
+  there: it never calls into the compiler, the program, the planner or a
+  Nim app.
 
 ## The iOS app: `docs/ios-app.md`
 
@@ -168,10 +172,11 @@
 ## A scene that is one app: `docs/scene-apps.md`
 
 - A scene written `"app": "<key>"` with no nodes (the key an entry of its own
-  `apps`) IS that app: the runtime gives it no program and renders it with
-  `interpreter.runSceneApp` (the app's `get()` drawn over the canvas by
-  render/image), and `test_scene_app.nim` holds that render to the program
-  of the graph it stands for, pixels and log lines. The app is the unit; the
+  `apps`) IS that app: the runtime gives it no program and sets up none of
+  its graph, and renders it with `interpreter.runSceneApp` (the app's
+  `get()` placed over the canvas by `utils/place_image.nim`, the call
+  render/image draws with too), and `test_scene_app.nim` holds that render
+  to the program of the graph it stands for, pixels and log lines. The app is the unit; the
   graph is for the scenes that need one. So: the scene says it is one app,
   and nothing ever takes a graph for one by its shape; a one-app scene is
   never turned back into a graph to be held, edited or run, only for a
@@ -185,11 +190,20 @@
   the editor, and a save, a preview and the AI get the scene as written.
   "Main app" in the scene settings (temporary) picks which of a scene's apps
   is the scene, or none for a diagram; a diagram made one app loses its
-  nodes. The samples that are one app are written so (111 of 169, the doc's
+  nodes. The samples that are one app are written so (168 of 169, the doc's
   "The samples"), and so is a new one: `app` and no nodes, its fields the
-  scene's, read from `app.state`; a sample is a graph only when it needs one
-  (several apps, a `repo/apps` app set up by its node, built-in apps and
-  code nodes around a picture). Both planes hold such a scene as written and
+  scene's, read from `app.state`, a feed or a clock that fed the picture a
+  module of the app (its cache `frameos.remember`), an event node its
+  `onEvent`, `render/text` the app's own text, a photo placed by the app
+  (`fetchImage`'s `fit`, a caption `frameos.draw` over it, a QR code
+  `frameos.qr`: docs/jsx-ui.md "A photo that is the picture"); a sample is a
+  graph only while it needs what an app cannot do yet (a browser run on a
+  Pi for a screenshot: the doc has it; a camera's snapshot is
+  `frameos.videoFrame`, no shell command). A
+  JavaScript app's `"files"` permission (pictures anywhere on a Pi) is read
+  off its code like the others, `storage: "files"` on `listAssets` or
+  `loadAssetImage`: a list written by hand does not outlive a save. Both
+  planes hold such a scene as written and
   read its nodes through
   `scene_nodes` (`app/utils/scene_app.py`) / `sceneNodes`. A runtime from
   before `firstRuntime` (2026.12.3, in the corpus) is sent the graph by
@@ -204,6 +218,34 @@
   `scene_store_linux.nim` and `fos_store.c`: keep the two alike). The scene
   guide teaches the form to the scene AIs. The browser flasher sends a
   standalone board its samples by the release it writes (`scenesForRelease`).
+
+## An app paints what the built-in apps painted: `docs/jsx-ui.md` "The canvas of the render"
+
+- An app can do on the public `frameos` API what a graph of built-in apps
+  does: paint the canvas of the render (`frameos.canvas()`), a room at a
+  time, with calls that ARE the built-in apps' code, never a second copy:
+  `frameos.text` is the Text app's `run` (`utils/text.nim` `drawTextIn`),
+  `frameos.splitBox` the Split app's cells (`utils/split_cells.nim`),
+  `frameos.picture` New image's `filledImage`, `frameos.placeImage` Render
+  Image's `utils/place_image.nim` (placements, offsets, blend modes, the fit
+  on the rectangle drawn), `frameos.qrImage` the QR Code app's picture
+  (`utils/image.nim` `qrPicture`) and a camera's still `frameos.videoFrame`.
+  A rule of text, of a grid or of a
+  placement changes in that one place, and `test_canvas_natives.nim` holds
+  each call to its app. They are one native (`jsPaint`): what is drawn
+  into comes first, then one options object read where it lies, with one
+  word for one thing (`box`, `fit` the placement, `autoFit` the color fit,
+  `color`, `opacity`); a new call is a case there, never a wrapper in the
+  prelude or a word of its own. **The frame's own address in a QR code is the
+  runtime's to write** (`link`, `utils/url.nim` `frameLink`): it holds the
+  frame's access key, so no call hands it to a scene's JavaScript as text.
+- An app that takes the canvas places the panel's automatic fit itself
+  (`ExecutionContext.fitByApp`: a picture where it is placed, text and fills
+  left as drawn). A picture an app keeps for later renders is the runtime's
+  (`keep`, `frameos.keepImage`, `hasImage`, `releaseImage`), held to the
+  memory rules a graph's cache had: what a picture's size is held to and
+  which rectangle is fitted show on a board, never on a host with the fit off
+  and memory to spare, so a test of them runs as a board too.
 
 ## Scene events: the contract is `docs/events-contract.json`
 
@@ -594,6 +636,15 @@
   A function whose address is compared, or that something outside the
   archive names, must stay out of the fold: the tool refuses any use that is
   not a call or a Nim type descriptor's.
+- A vendored e-paper driver's runs of constant sends, waits and busy waits
+  are tables in its own source, read by `DEV_Sequence` on the Pi and the
+  ESP32 alike (`frameos/src/drivers/waveshare/README.md` "Sequences";
+  `frameos/tools/epd_sequences.py` writes them into a driver copied fresh
+  from upstream). `test_epd_bus_traces.py` holds every driver the firmware
+  links to the bus trace in `epd_bus_traces.json`, as written and as folded:
+  a driver change that moves a panel's trace writes the file again and says
+  why. Never turn a driver's statements into tables at the copy step (#1209
+  was declined for that).
 - newlib's formatter and scanner are not in the image: the `printf` family
   is `fos_printf.c` (doubles through QuickJS's `js_dtoa`) and `sscanf` /
   `siscanf` are `fos_sscanf.c`, both `--wrap`s, both byte for byte newlib's
@@ -1205,6 +1256,29 @@
   plane's `set_frame` panel name), so never key a speed decision on paper.
   In the firmware, `fos_display_fast` is the speed (every LCD, that one
   too) and `fos_display_is_lcd` the RGB/QSPI frame buffers.
+- **The retained tree** (`docs/jsx-ui.md` of that name; `docs/greenfield.md`
+  step 4.2 and 4.3; experimental, off by default): an app whose config.json
+  says `"jsx": "tree"` keeps the tree it rendered, in C
+  (`js_runtime/jsx_native.nim`: fibers matched by key, else place and type;
+  hooks `useState` / `useReducer` / `useMemo` / `useCallback` / `useRef`;
+  `get()` its root component), and `jsx.nim` `treeSync` reads only what
+  changed into nodes, every other node the object it was. Both readers read
+  an element through `jsx.nim` `element`: a new attribute goes there once.
+  A kept node says what its element's props say and nothing else, so what a
+  node takes from anywhere else (a picture by its ref, a theme's look) is
+  marked to be read again (`FosVolatile`, `JsxMemo.themed`): a new one of
+  those gets a mark, or a kept node shows the old one. A handler is found
+  through its element at the call (`treeHandler`), never kept by number.
+  Scene code runs wherever the tree reads props, keys and components: the C
+  holds what it walks, and `test_jsx_tree.nim` has the hostile cases, run
+  under ASan when the C changes (`-d:useMalloc
+  --passC:-fsanitize=address --passL:-fsanitize=address`). Every test that draws JSX
+  must also pass with `FRAMEOS_JSX_TREE=1`, which forces the tree on for
+  every app (but for the four in `test_jsx_events.nim` that count the
+  classic `memo()`'s calls), and `-d:frameosJsxTreeAll` does it for a bench
+  image. The prelude's `__frameosJsx` is a property of the global object,
+  never a `const`: a global lexical binding hides the C factory that is
+  installed as that property (it did until 2026-12-08).
 - Flash is the budget: the layer cost +37.3 KB on the ESP32-S3 image. A new
   class or element goes in `tailwind.nim` / `layout.nim`, `docs/jsx-ui.md`
   and the scene guide's JSX section, and the PR says what it cost (the
@@ -1379,6 +1453,31 @@
   runs on a task the Nim runtime knows nothing about: plain values and
   pointers only, no ref, no allocation, no log, nothing that raises.
 
+## What a JS app reads: plain objects (`docs/greenfield.md` step 2)
+
+- `app.config`, `app.state` and `app.frame` are frozen plain objects made
+  when the app first reads them (the app object's getters, `jsGetAppMeta`)
+  and let go by `syncAppViews` (`js_runtime/app_runtime.nim`) only when what
+  they show moved; `context` is one object an app keeps, the prelude
+  setting only the values a call changed (`contextArgs` hands them); what moves by itself (the
+  battery, `nextSleep`, the payload, the canvas) is a getter. On an
+  ESP32-S3 a native call is ~0.12 ms and a JS object ~15 µs a property:
+  never build per call what an app may not read (the scene start paid
+  6 ms an app for views it built eagerly, 2026-12-07). The runtime makes
+  a view with QuickJS's own calls (`buildValuesView`, `buildFrameView`),
+  never a loop in the prelude, and converts an object or array value when
+  the app reads it, not when the view is made (the prelude's builders
+  were 24 ms of a desktop's start, 2026-12-09).
+  The views compare the values they were built from by identity, so **a
+  scene's state and an app's config are changed by replacing a key's value
+  (`node[key] = value`), never by changing a value in place**, tests
+  included (copy, change, put back). An object an app reads from them is a
+  copy it may change and save with `setState`.
+- The natives take what the app hands over as JS values, read by
+  `jsPlainToJson` (`runtime.nim`) the way JSON.stringify reads them; JSON
+  text stays only where the far side is text (the host's `storeAction` and
+  frame / code ops, `remember`, an HTTP body). A new native takes objects.
+
 ## Big text in a JS app: `frameos.openLines`
 
 - A JS app's field with `"capabilities": { "byteIter": {} }` gets a spooled body
@@ -1496,7 +1595,7 @@
   states `settings.needs` is taken at its word, `video` included: Files plays
   video on a Pi, lists none on an ESP32 and states its needs without it. The samples are
   Video player, Files (its viewer), Immich videos, Camera wall, Video from
-  URL, Archive films and Slow movie, all out of the playground.
+  URL, Archive films, Slow movie and Webcam (RTSP), all out of the playground.
 
 ## ESP32 memory: `docs/esp32-memory.md`
 

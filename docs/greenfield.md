@@ -283,7 +283,8 @@ SVG nodes again with numbers and colours written as attribute strings, and
 pixie's element list, diffed for damage (`utils/svg_frames.nim`) and
 rasterized. A reconciler has grown in piece by piece (`memo` in C,
 `signal()` splices, `UiMemo`, held parses, keyed-style damage matching),
-while `docs/ui-todo.md` still records "No vdom, no hooks, no reconciler".
+while `docs/ui-todo.md` recorded "No vdom, no hooks, no reconciler" (taken
+back 2026-12-08: step 4.2 and 4.3 have begun, behind a per-app switch).
 Around it:
 
 - about eight change detectors (SVG damage and scroll moves, `PixelFrame`
@@ -609,8 +610,13 @@ behind a required upgrade stop (`docs/upgrade-stops.md`).
     objective.** So what stands in for a caught Defect is, for now, the
     Defect: code that keeps Nim keeps it, and a part moved to C answers
     the question when it moves.
-  - Still open: the two `docs/ui-todo.md` revisions (decision 4, needed by
-    step 4) and the open decisions below as their steps come.
+  - **Taken 2026-12-08** (owner): "Immediate-mode render … No vdom, no
+    hooks, no reconciler" is taken back, and `docs/ui-todo.md` says what
+    stands in its place (a retained tree, components with state). "A UI is
+    an SVG" stands for now: the tree of step 4.2 and 4.3 changes what is
+    read from an app, not what is drawn, and 4.4 is where it is revised.
+  - Still open: "A UI is an SVG" at step 4.4, and the open decisions below
+    as their steps come.
 - [x] **0.2 The freeze** above, written into AGENTS.md beside the rules it
   replaces, so a new subsystem does not add to what is being taken apart.
   (2026-12-04: AGENTS.md "Where the runtime is going".)
@@ -888,6 +894,24 @@ runtime's, on both planes.
     (`embedded/esp32/tools/cut_reach.py`, #1265, over the linker map and the
     objects' relocations, cut at `compileScene`). The decision stays open:
     a frame with no plane and the Code editor still compile on the frame.
+  - **Proposed in its place (2026-12-08, with 1.7's first step): lower a
+    graph to an app, on the public API.** A program from the plane is
+    today's kit program. Its natives (`g r s ei …`) and the kit are the
+    firmware's own, so a plane that ships programs makes them a contract
+    between every plane and every firmware in the field, for a format 1.7
+    then removes. The other target is the one decision 3 names: the graph
+    compiled to a scene that is one app (1.1), whose module does what the
+    program's glue did by calling `frameos` as any app does. That contract
+    exists and is versioned already (the scene guide, the declarations), a
+    runtime from before a call keeps getting the graph (1.1 lowers the other
+    way for the same reason), and it is 1.7's "its nodes are calls" done
+    once instead of twice. The compiler for it is written once, in
+    JavaScript: it then runs wherever a scene is saved (the editor, the
+    cloud, a backend through the node it already renders with) and, for a
+    frame with no plane and the Code editor, in the frame's own QuickJS
+    (the compiler was ported to JavaScript once, kept as bytecode in the
+    image: −7,152 B and +0.1 s a graph scene's start on the S3; never
+    merged). The owner's to take.
 - [ ] **1.7 Decision: the graph's runtime off the device.** The compiler is
   24 KB; what runs the graph is the rest of the 180 KB (decision 1's
   table). Once a graph arrives as a module (1.6), its nodes are calls: the
@@ -909,19 +933,172 @@ runtime's, on both planes.
     apps, `utils/text`, the resampler's paths), the planner 7.8 KB. Inside
     the −120 to −165 KB of `docs/perf-todo.md`. What the calls must keep
     (decode, resample, text, split as natives) comes back out of that.
+  - **Started (2026-12-08): a scene that is one app stands on that app
+    alone, and the apps-only build.** After 1.1 such a scene had no program
+    but still stood on its graph: three nodes, a `render/image` Nim app to
+    draw it, the planner's plan for its one edge. Now its start makes the
+    one app and `runSceneApp` does the rest (`docs/scene-apps.md`: the
+    canvas offered, `get()`, an error painted, the picture placed by
+    `utils/place_image.nim`, which `render/image` draws with too), held to
+    the scene's graph as before. Nothing on that path reaches the graph, so
+    the runtime builds without one: `-d:frameosNoGraph`
+    (`interpreter.GraphRuntime`, a `when` at each of the ten calls into the
+    graph, no definition fenced), in which a scene is an app or does not
+    start. No release is built so: it is this step's measure, and
+    `test_scene_app_only.nim` is compiled so, so that a one-app scene never
+    grows a way back into the graph.
+    - **Image (ESP32-S3 generic, 8 MB layout, main 6d2a6aab9 at
+      3,451,728 B):** the default build **+768 B** (the scene's own start
+      +417; `runSceneApp` +233, which no longer borrows the graph's hint and
+      field helpers; `placeImage` +461 against −454 in `render/image`). The
+      apps-only build **3,276,096 B: −175,632 B**, 90.9 % of the slot
+      against 95.8 %, 32.1 KB above the 90 % line. The call graph's cut gave
+      159 KB; the build drops 16 KB more. Where it went: the Nim apps and
+      their loaders 47.4 KB, the interpreter's graph half 26.4, the compiler
+      24.3, `utils/text` 12.4, `app_config` / `cache_key` /
+      `app_capabilities` / `node_config` 11.0, table instances 8.4, the
+      planner 7.7, the kit's bytecode 7.2, spool and `Value`'s readers 6.1,
+      the registry 5.4, the resampler 4.3.
+    - **On a board (reTerminal E1002, the apps-only image in ota_0, then
+      2026.12.2 back):** the graph scene it held does not start (`Scene
+      big-typographic-clock is a node graph: this FrameOS runs only scenes
+      that are one app`); Clock and Calculator written as one app start and
+      draw (first render 720 and 1,266 ms, Calculator's next 173 ms).
+  - **What the graphs left are made of** (the samples at 6446514f5: 163
+    scenes, 111 one app, 52 graphs; nodes, and in how many of the 52):
+
+    | Node | Nodes (scenes) | As a call from an app |
+    |---|---|---|
+    | state | 258 (46) | `app.state.<field>`: there |
+    | an app of the scene's own | 94 (41) | another of the scene's apps run with a config: **not there** |
+    | `render/image` | 63 (43) | a picture over the canvas at a placement: the native is `placeImage`, **no call yet** (`<img>` is the JSX way) |
+    | code | 64 (28) | the snippet, as it is |
+    | `render/text` | 21 (17) | **the open one**: `utils/text` and its app are 17.5 KB as a native; as JSX text the typesetting, and so the picture, changes |
+    | `logic/nextSleepDuration`, `setAsState`, `ifElse`, `breakIfRendering`, `data/parseJson` | 52 | `setNextSleep`, `setState`, `if`, a check, `JSON.parse`: there |
+    | `render/split` | 12 (7) | a loop over rectangles of the canvas: needs a target that is a view of it, **not there** as a call (`<Scene>` and holes have it natively) |
+    | dispatch, the other events (button 10, keyDown, textInput, wheel) | 23 | `frameos.dispatch`, `onEvent`: there |
+    | `data/downloadUrl`, `downloadImage`, `localImage` | 9 | `fetchText`, `fetchImage`, `loadAssetImage`: there |
+    | `render/color`, scene, `data/qr`, `render/zoomPan` | 12 | a fill and `<Scene>` are there; a QR code and the resampler (4.3 KB) are **not** |
+    | `data/chromiumScreenshot`, `rstpSnapshot` | 2 | a Pi's alone, never in this image |
+    | a node's cache | 33 nodes | a value the module keeps (`remember`, or its own variable while the interpreter lives) |
+
+    `render/gradient`, `svg`, `opacity`, `data/newImage`, `resizeImage` and
+    `rotateImage` are in no sample.
+  - **The route from here**, each step its own PR with its image delta:
+    1. *(done above)* the one-app scene on its app alone; the apps-only
+       build as the measure.
+    2. The calls the table lacks, as `frameos` API (a new native is C, per
+       the freeze): another app of the scene, a picture placed, a view of
+       the canvas, text. Each comes back out of the 175 KB, so each says
+       what it cost, and `render/text` is decided there: the native, or
+       the pictures.
+    3. The lowering (1.6's proposal), held by rendering every sample both
+       ways as 1.1 was, the other way round: the graph on its program
+       against its lowered app, pixels and log lines.
+    4. The image drops the graph: both planes send every runtime that reads
+       the calls the lowered scene, the store serves it, and a frame's own
+       stored scenes are lowered at a required upgrade stop
+       (`docs/upgrade-stops.json`) before the reader goes.
 
 ## Step 2: the bridge (decision 5)
 
 In Nim where the code is Nim today, written to carry over to C.
 
-- [ ] **2.1 `app.config`, `app.state`, `app.frame` as frozen objects**, built
+- [x] **2.1 `app.config`, `app.state`, `app.frame` as frozen objects**, built
   when they change (a generation number) instead of a native call per
   property read. Measure the 0.3 ms read and a Weather frame.
-- [ ] **2.2 Options read straight off the JS object**, as `jsx.nim` reads a
+  - **Done (2026-12-07):** no generation number: a scene's state and an
+    app's config already change only by a value replaced, so
+    `syncAppViews` keeps the values each view was built from and makes the
+    view again when one of them is not the same node (`JsonView.moved`);
+    `app.frame` keeps its plain values (`FrameView`) and makes them again
+    when one moves, its live ones (battery, storages, the scene list) stay
+    getters. An object read from a view is a copy the app may change (the
+    Files sample changes its `spot` and saves it). `setState` marks the
+    state view and the next read of `app.state` makes it (once, not at every
+    write). A view is made when the app first reads it (the app object's
+    getters), so a call that reads none costs nothing. `context` is one
+    object an app keeps, the prelude setting only the values a call
+    changed (`contextArgs` hands them in the call's arguments) (a tap's render sets none); its payload, `nextSleep` and canvas
+    are getters. The Proxy, `jsGetAppConfig`, `jsGetAppState` and
+    `jsGetAppKeys` are gone.
+  - **Host (x86, `-d:release`, per call into an app):** an empty call 0.5 →
+    2.1 µs (the context object made per call is 1.6 of that), ten
+    `app.config` reads 2.3 µs → nothing, ten `setState`s of an object
+    25 → 15 µs. A call that reads eight values is even on the host; on the
+    S3 a native call is the expensive part (0.3 ms a read).
+  - **On the board (SenseCAP, A/B in turn against greenfield-step1
+    7e51cc5, `~/.frameos-bench/greenfield-baselines/ab-2.1/`):** a
+    Calculator key's `get()` 11.2 / 11.7 → 10.4 / 10.4 ms, its whole render
+    inside the spread (64.5 → 66 ms, ±5). The scene's start was 14 to 22 ms
+    slower in both rounds (1,616 / 1,625 → 1,638 / 1,638 ms), all of it in
+    `init` outside the compile (69 → 87 ms). The image: +1,056 B (the
+    views' builders and the walker, 4.9 KB of Proxy natives and stringify
+    paths gone).
+  - **The start, located (2026-12-07, timers around init's parts and
+    micro-benchmarks on the SenseCAP):** the first call into each app made
+    all three views, 5 to 8 ms an app (the frame view's builder alone
+    1.8 ms: 28 keys at ~15 µs a property, getters and a freeze), and every
+    call made its context, 0.65 ms. A native call from JS is ~0.12 ms on
+    the S3, `frameShown` 62 µs, a 7-key object literal ~0.1 ms. So the
+    views are made when first read and `context` is kept and changed in
+    place. On the board after it (A/B in turn, two rounds,
+    `ab-fix/`): a Calculator key's render is even with greenfield-step1,
+    and the scene's start is +35 ms of ~1.6 s where it was +44 (compile
+    +14, the same source parsed, so placement or GC; `init` +19; the first
+    `get` +17). The host's Calculator bench is 3% slower. Reduced, not
+    gone: the rest is in the prelude's getters and the views' first
+    reads, and the next lever is fewer natives per first read. The image:
+    +1,728 B against greenfield-step1 (+672 against this step before the
+    fix).
+  - **The first reads, located (2026-12-09, on main 6d2a6aab9: a
+    collection counter and a timer per call and per view on the debug
+    render line, the SenseCAP, three starts a build in turn,
+    `~/.frameos-bench/greenfield-baselines/ab-gc/`):** against main the
+    whole start was even (1,732 → 1,725 ms) and the compile is placement
+    (691 → 682 ms for the same source, and 691 again in the next build);
+    both builds run the same two collections in it. What was slower is the
+    first `get`, 62 → 81 ms: the prelude made `app.state` four times in a
+    start (a desktop sets its state as it reads it), 3.5 ms a time, and
+    `app.frame` twice, 5 ms a time, 24 ms where main's reads of the same
+    values were 3.3. Each build of the state converted every window and
+    icon the desktop holds and walked the result again for its getters,
+    and a read of one copied it again in JavaScript. So the runtime makes
+    the views with QuickJS's own calls (`buildValuesView`,
+    `buildFrameView`, `show`: a property defined, no loop of the
+    prelude's), and an object or an array is a getter bound to its view
+    and key (`burrito.newBoundFunction`, `jsGetAppView`) that converts it
+    when it is read, once. The same six views: 3.6 to 4.2 ms and 2.7 to
+    3.3 ms in all, the first `get` 64 ms, the start 1,720 ms; a
+    Calculator key's render 70 ms as before, its `get` 12.5 → 11.5. What
+    is left of the start is the context's first fill, ~1.5 ms an app
+    (`init` outside the compile 38 → 42 ms). A view an app kept past a
+    change reads its objects and arrays as the runtime holds them now,
+    its plain values as they were. Builds without the timers, in turn
+    (main, this step before, now): the first `get` 58.9 → 81.8 → 59.0 ms,
+    the start 1,716 → 1,732 → 1,699 ms. The image: −32 B against this
+    step before it (the prelude's builders gone, 880 B of text, for the
+    native ones), +1,536 B against main before the step.
+- [x] **2.2 Options read straight off the JS object**, as `jsx.nim` reads a
   tree, retiring the `JSON.stringify` → `parseJsonBounded` natives one by
   one (27 sites in the app prelude).
+  - **Done (2026-12-07):** `jsPlainToJson` (`runtime.nim`) reads a plain
+    object, an array and the scalars as `JSON.stringify` with the apps'
+    replacer would, and hands anything stringify treats its own way (a
+    Date, a `toJSON`, a Map) to stringify. The log arguments, `dispatch`,
+    `setState`, `getSetting`, `httpRequest`, `fetchImage`, `fetch`'s init,
+    `canvas`, the streams, the asset calls, `openLines` and `video` take
+    objects; `fetchImage` answers an object. Text stays where the far side
+    is text: `storeAction` and the frame / code / transfer ops (the host
+    hooks take JSON), `remember` (kept as text), an HTTP body.
 - [ ] **2.3 Images, streams and videos as QuickJS class objects** with a
   finalizer, instead of tagged ids into `runtime.images`.
+  - **Not taken (2026-12-07):** the ids are how a render's images are
+    capped (`MaxKeptImages`, the thumbnails' 48) and let go at the end of a
+    call; a finalizer frees an image when QuickJS collects it, which on an
+    ESP32 is later than the render that made it, and a scene's images then
+    count against the next. It goes with step 3.6's per-scene list of what
+    a scene holds, which can free a class object at the scene's end.
 - [x] **2.4 Events typed inside the device.** An envelope carries a struct
   (the name's index in the contract, a typed payload for input and every
   contract event); a JS listener gets an object built as a JSValue; a
@@ -1051,7 +1228,7 @@ switched on per scene until it carries every sample, then the old path goes.
   packed style struct (what `ui/tailwind.nim` reads today, read once); the
   layout reads structs; what it emits carries numbers, not attribute
   strings (`docs/ui-todo.md` item 6).
-- [ ] **4.2 Component state.** Hooks with React's rules (`useState`,
+- [ ] **4.2 Component state** (begun 2026-12-08, see below). Hooks with React's rules (`useState`,
   `useReducer`, `useMemo`, keys), kept natively per component instance, so
   they outlive an interpreter torn down between renders; a change re-runs
   that component alone. `signal()` becomes the implementation or stays the
@@ -1066,7 +1243,8 @@ switched on per scene until it carries every sample, then the old path goes.
   and a second hook keeps what must survive. With 3.6 an awake frame no
   longer tears a scene's interpreter down for memory, which leaves the deep
   sleeper as the only case.
-- [ ] **4.3 The retained node tree**: components' output reconciled into it
+- [ ] **4.3 The retained node tree** (begun 2026-12-08, see below):
+  components' output reconciled into it
   by key and position (in C, where `memo` already is); dirty flags and
   relayout boundaries; a keypad press lays out the key, not 55 nodes.
 - [ ] **4.4 A display list between layout and rasterizer**: rectangles,
@@ -1112,6 +1290,67 @@ switched on per scene until it carries every sample, then the old path goes.
   for +15.4 KB, though it halved a laptop's walk) and a structural digest
   per JSX node. Both sped up the walk, which is 3–5 ms. Everything in this
   step is judged on the board.
+- **Begun 2026-12-08: 4.2 and the first half of 4.3**, behind an app's
+  `"jsx": "tree"` (off by default, no sample switched; `docs/jsx-ui.md`
+  "The retained tree"). What is there: the tree in C (fibers matched by key,
+  else place and type, `get()` its root component), `useState`,
+  `useReducer`, `useMemo`, `useCallback`, `useRef`, signals subscribing any
+  component, and only the nodes of what changed read again, every other
+  node the object it was. The decision inside 4.2 is taken the second way:
+  **hook state lives with the interpreter**, and `app.state` /
+  `frameos.remember` keep what must outlive one, as before. What is not:
+  `useEffect` and context, relayout boundaries (the layout still starts at
+  the root and takes back what node identity tells it), and everything from
+  4.4 on, so emit, parse, the damage diff and the raster are untouched.
+  - Flash: **+10,176 B** on the generic ESP32-S3 image (3,451,728 →
+    3,461,904, 95.76 % → 96.04 % of the slot). About 4.9 KB of today's
+    image is the classic `memo()` slots and splices this replaces, which go
+    when the tree carries every sample: about +5.2 KB then.
+  - SenseCAP, in turn, one tap's render in ms (debug 0; two rounds, n = 16), a 10 × 10
+    grid of cells a tap toggles, written four ways:
+
+    | The grid written as | ms | get | walk | layout | emit | parse | raster |
+    |---|---|---|---|---|---|---|---|
+    | plain components, module state (a whole `get()`) | 115.5 (111–140) | 20.4 | 31.3 | 20.2 | 8.4 | 4.5 | 11.4 |
+    | `memo()` and a `signal()` per cell | 50.5 (47–76) | 2.1 | 1.7 | 10.1 | 8.7 | 4.5 | 11.4 |
+    | `useState` in each cell, the tree | **50** (48–73) | 2.1 | 1.9 | 9.9 | 8.8 | 4.6 | 11.4 |
+    | the plain one, the tree switched on | **83** (79–108) | 35.3 | 1.8 | 9.7 | 7.7 | 4.6 | 11.1 |
+
+    Component state reaches what `memo()` and signals reach, written as
+    React is written; an app that changes nothing but the switch gets a
+    quarter off, from a walk and a layout that see what stayed. **Its
+    `get()` got slower, 20.4 → 35.3 ms**: reading a hundred components into
+    the tree costs 15 ms more than running them where they are written
+    (about 37 µs a fiber on the S3), and that is the next thing to cut.
+    The first cut is in: the tree keeps the atoms an element is read by
+    (`type`, `props`, `key`, `length`) instead of looking the names up per
+    element, 37.3 → 35.3 ms for +96 B (three rounds against two, in turn).
+    The other 15 ms are not in the names.
+  - The standing samples under the Windows 98 desktop, two rounds each in
+    turn (main, the branch, the branch with the tree forced on for every
+    app, `-d:frameosJsxTreeAll`):
+
+    | ms a tap's render (debug 0) | main | branch, tree off | tree on for every app |
+    |---|---|---|---|
+    | Calculator key | 62, 63.5 | 62, 62 | **56.5, 57.5** |
+    | Home card | 72.5, 72 | 74, 74 | 73.5, 74 |
+    | DVD Logo Bounce, fps | 29.2, 29.2 | 29.2, 28.6 | 29.2, 28.6 |
+
+    The Calculator, plain components and a whole `get()` a key, gains from
+    the walk and the layout (5.1 → 0.2 ms, 7.1 → 4.4 ms) and pays in `get()`
+    (11.9 → 12.8 ms). **Home did not improve**: it is `memo()` and signals
+    already, and under the tree its `get()` is 2.5 ms more and its walk 2 ms
+    less. It also reads 1.5–2 ms slower on
+    the branch with the tree off; the split puts that in the raster (17–18
+    ms against 14.5–16.7), which nothing here touches, so the likeliest
+    reading is code that moved (125 more long calls until `link_order.txt`
+    is made again). The DVD logo is where it was: it is step 4.5's. With
+    the tree kept for the desktop and three scenes, 22 to 36 KB less PSRAM
+    was free.
+  - Next, in the order the numbers give: the tree's own reading (props
+    compared without listing them is the next try); relayout boundaries
+    (layout 10 ms and emit + parse 13 ms of that 50 ms toggle are for one
+    cell of a hundred); `useEffect`; then the samples, a few at a time.
 
 ## Step 5: one engine shape, one native language (decisions 1, 7 and 9)
 
@@ -1200,6 +1439,23 @@ Independent of steps 1 to 5; either can go first.
   their source, one by one, as sequence tables plus each controller's
   quirks, each checked against its bus trace (the harness #1209 built). The
   same for the LCD controllers' init tables.
+  - **The runs, done (2026-12-11):** in the 73 vendored drivers the
+    firmware links, every run of five or more constant sends, waits and busy
+    waits is a table in the driver's own source (218 of them), read by one
+    `DEV_Sequence` (`DEV_Sequence.c`, 107 B) through the driver's own
+    functions, on the Pi and the ESP32 alike
+    (`frameos/src/drivers/waveshare/README.md` "Sequences"). Every one of
+    those drivers is held to the bus trace it had before, as written and as
+    the ESP32 build folds it (`test_epd_bus_traces.py`,
+    `epd_bus_traces.json`: 90 traces of init, clear, display, sleep and the
+    partial waveforms). The ESP32-S3 image: 3,482,848 → 3,478,784 B
+    (**−4,064**, the drivers −4,162). The LCD controllers' inits were
+    tables already (`k_st7701s_init`, `k_co5300_init`, …).
+  - Left: the quirks. What a table cannot say (a busy wait between two
+    controllers, a LUT sent from an array in a loop, a window from the
+    panel's size) is still the vendor's code, controller by controller, and
+    FrameOS's own drivers (`it8951.c`, the X4 Pro's, the SSD2677) are their
+    own.
 - [ ] **6.2 Decision: `/state` off SPIFFS.** Land the filesystem bench's
   findings in `embedded/esp32/README.md` "Scene storage" first, its write
   side included (a scene put under a tap, the erase stalls, wear), and its
@@ -1220,8 +1476,8 @@ Independent of steps 1 to 5; either can go first.
 | What stands in for a caught Defect | 0.1, with the one above | a wrong index in native code is a crash, not a failed window: app code in JS, checked readers and fuzzers, regions, against the containment the owner kept on 2026-11-18 |
 | Retained tree and hooks replace "A UI is an SVG" / "no reconciler" | 0.1 | the reasons for both (one rasterizer, one damage model) are kept by the display list |
 | Fields declared once | 1.2 | one declaration a field against a rule in three languages, lowering on both planes and a changed meaning for scenes already on frames (#1241, closed) |
-| The program compiled by the plane | 1.6 | −24 KB against frames with no plane and the Code editor on the frame |
-| The graph's runtime off the device | 1.7 | −120 to −165 KB (estimated) and ~7 ms a render against lowering the stored corpus on both planes and keeping every picture |
+| The program compiled by the plane, or a graph lowered to an app on the public API (proposed 2026-12-08) | 1.6 | −24 KB against frames with no plane and the Code editor on the frame; lowered, the compiler is JavaScript and runs on the frame too |
+| The graph's runtime off the device | 1.7 | −175 KB measured (the apps-only build, 2026-12-08), less the calls a lowered graph needs, against lowering the stored corpus on both planes and keeping every picture (`render/text` the hard one) |
 | A runtime per scene on 8 MB boards | 3.1 | about 115 KB of PSRAM more per window against one scene's OOM resetting all |
 | The system runtime's heap | 3.1 | PSRAM held for good against UI in two languages and 15–45 KB of flash |
 | What state survives an interpreter | 4.2 | state limited to what copies, on every frame, against two hooks to teach |

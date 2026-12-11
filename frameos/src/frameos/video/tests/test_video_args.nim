@@ -99,6 +99,31 @@ suite "video args":
     check parseFit("nonsense") == vfContain
     check stillArgs(VideoSource(input: "/a.mp4"), 3, 64, 36, vfCover, vpRgba).has("-frames:v", "1")
 
+  test "a still waits as long as its caller says: a second to two minutes, 15 s when it says nothing":
+    check stillWaitMs(0) == 0 and stillWaitMs(-3) == 0 and stillWaitMs(NaN) == 0 and stillWaitMs(Inf) == 0
+    check stillWaitMs(0.2) == 1000 # never under a second
+    check stillWaitMs(15) == 15_000 and stillWaitMs(2.5) == 2500
+    check stillWaitMs(900) == MaxStillWaitSeconds * 1000 # the render thread is what waits
+    let camera = VideoSource(input: "rtsp://cam/stream", scheme: "rtsp")
+    # ffmpeg gives up on a silent camera when the caller would: its timeout is in microseconds.
+    check stillArgs(camera, 0, 64, 36, vfCover, vpRgba).has("-timeout", "15000000")
+    check stillArgs(camera, 0, 64, 36, vfCover, vpRgba, stillWaitMs(60)).has("-timeout", "60000000")
+    check stillArgs(camera, 0, 64, 36, vfCover, vpRgba, stillWaitMs(60)).has("-rtsp_transport", "tcp")
+    let page = VideoSource(input: "https://cam/shot.mjpg", scheme: "https")
+    check stillArgs(page, 0, 64, 36, vfCover, vpRgba).has("-rw_timeout", "15000000")
+    check stillArgs(page, 0, 64, 36, vfCover, vpRgba, stillWaitMs(3)).has("-rw_timeout", "3000000")
+    # A frame at the video's own size waits the same, and is a BMP: it says
+    # its size, where raw pixels are the box's.
+    let whole = wholeStillArgs(camera, 0, stillWaitMs(60))
+    check whole.has("-timeout", "60000000") and whole.has("-rtsp_transport", "tcp")
+    check whole.has("-frames:v", "1") and whole.has("-c:v", "bmp") and whole.has("-f", "image2")
+    check "-vf" notin whole and "rawvideo" notin whole
+    check whole[^1] == "pipe:1"
+    check wholeStillArgs(VideoSource(input: "/a.mp4"), 2.5).has("-ss", "2.500")
+    check "-ss" notin wholeStillArgs(VideoSource(input: "/a.mp4"), 0)
+    # A player's are its own, whatever a still asked.
+    check decodeArgs(camera, 320, 180, vfFill, vpGray, 0, 30, loopFile = false, threads = 0).has("-timeout", "15000000")
+
   test "ffprobe's answer: a phone's turned video is tall, a stream has no duration":
     let phone = parseProbe("""{"streams": [{"codec_name": "h264", "width": 1920, "height": 1080,
       "avg_frame_rate": "30/1", "r_frame_rate": "30/1", "side_data_list": [{"rotation": -90}]}],
