@@ -269,6 +269,14 @@ proc addWebRoutes*(router: var Router, connectionsState: ConnectionsState, admin
       respondFrameWebAsset(request, "assets/compiled/frame_web" & request.path)
   )
 
+  # The scene editor's live preview worker, when the frame's build shipped one
+  # (prepare_assets.py copies frontend/public/frameos-wasm in). Served from
+  # the same embedded frame_web assets; absent, it is the plain 404.
+  router.get("/frameos-wasm/**", proc(request: Request) {.gcsafe.} =
+    {.gcsafe.}:
+      respondFrameWebAsset(request, "assets/compiled/frame_web" & request.path)
+  )
+
   router.post("/setup", proc(request: Request) {.gcsafe.} =
     {.gcsafe.}:
       if not netportal.isHotspotActive(globalFrameOS):

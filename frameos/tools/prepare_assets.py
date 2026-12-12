@@ -30,6 +30,14 @@ MODULE_OUTPUTS = (
     Path("src/assets/tz_aliases.nim"),
 )
 
+# The scene editor's live preview worker, built by build_wasm.sh into the
+# frontend's public folder: a frame serves it beside the web app (web_routes's
+# /frameos-wasm/**), so an editor on the frame previews scenes too. Absent on
+# a checkout that never built it (CI's runtime job): the frame then has no
+# preview, as before.
+PREVIEW_WASM_SOURCE = Path("../frontend/public/frameos-wasm")
+PREVIEW_WASM_TARGET = Path("assets/compiled/frame_web/frameos-wasm")
+
 MODULE_SOURCE_FILES = (
     Path("assets/compiled/web/control.html"),
     Path("assets/compiled/fonts/Ubuntu-Regular.fosf"),
@@ -181,6 +189,17 @@ def hash_frontend_inputs(project_root: Path) -> str:
 
 def missing_frontend_inputs(project_root: Path) -> list[Path]:
     return [entry for entry in FRONTEND_REQUIRED_SOURCE_FILES if not (project_root / entry).exists()]
+
+
+def install_preview_wasm(project_root: Path) -> None:
+    source = (project_root / PREVIEW_WASM_SOURCE).resolve()
+    if not source.is_dir():
+        return
+    target = project_root / PREVIEW_WASM_TARGET
+    if target.is_dir():
+        shutil.rmtree(target)
+    shutil.copytree(source, target)
+    print(f"Live preview bundle: {PREVIEW_WASM_TARGET.as_posix()}", flush=True)
 
 
 def iter_app_config_entries(project_root: Path) -> list[Path]:
@@ -434,6 +453,8 @@ def prepare_assets(project_root: Path) -> AssetPreparationResult:
             frontend_hash = hash_frontend_inputs(project_root)
         else:
             print("Frame frontend assets are up to date")
+
+    install_preview_wasm(project_root)
 
     modules_hash = hash_module_inputs(project_root)
     regenerated_modules = not module_outputs_exist(project_root) or manifest is None or manifest.modules_hash != modules_hash

@@ -44,6 +44,10 @@ proc contentTypeForAsset*(path: string): string =
     "image/png"
   elif path.endsWith(".woff2"):
     "font/woff2"
+  elif path.endsWith(".wasm"):
+    "application/wasm"
+  elif path.endsWith(".json"):
+    "application/json"
   elif path.endsWith(".woff"):
     "font/woff"
   elif path.endsWith(".ttf"):
