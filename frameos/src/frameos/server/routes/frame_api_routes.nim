@@ -1,7 +1,9 @@
 import json
+import base64
 import os
 import strutils
 import times
+import uri
 import mummy
 import mummy/routers
 import httpcore
@@ -592,6 +594,71 @@ proc addFrameApiRoutes*(router: var Router, connectionsState: ConnectionsState) 
         request.respond(Http404, body = "Not found!")
         return
       queueRuntimeControl(request, "reboot", "reboot")
+  )
+
+  router.post("/api/scene_preview_proxy", proc(request: Request) {.gcsafe.} =
+    ## The in-browser scene live preview's escape hatch, as the backend has at
+    ## /api/frames/{id}/scene_preview_proxy: the wasm worker fetches a scene's
+    ## URL from the browser first, and CORS sends it here. The frame reaches
+    ## its own network as it always does (docs/scene-previews.md is the
+    ## planes' side; this is the frame's own). Body: {method, url, headers,
+    ## bodyBase64, timeoutMs}; the response mirrors the upstream status and
+    ## bytes.
+    if not hasAdminAccess(request):
+      request.respond(Http401, body = "Unauthorized")
+      return
+    {.gcsafe.}:
+      let payload =
+        try:
+          parseJson(if request.body.strip().len == 0: "{}" else: request.body)
+        except JsonParsingError:
+          jsonResponse(request, Http400, %*{"detail": "Invalid proxy request body"})
+          return
+      if payload.kind != JObject:
+        jsonResponse(request, Http400, %*{"detail": "Invalid proxy request body"})
+        return
+      let url = payload{"url"}.getStr("").strip()
+      let httpMethod = payload{"method"}.getStr("GET").strip().toUpperAscii()
+      if httpMethod notin ["GET", "POST", "HEAD"]:
+        jsonResponse(request, Http400, %*{"detail": "Method not allowed"})
+        return
+      var parsed: Uri
+      var parsedOk = false
+      try:
+        parsed = parseUri(url)
+        parsedOk = true
+      except CatchableError:
+        discard
+      if not parsedOk or parsed.scheme notin ["http", "https"] or parsed.hostname.len == 0:
+        jsonResponse(request, Http400, %*{"detail": "Invalid proxy URL"})
+        return
+      var headers: seq[SimpleHttpHeader]
+      if payload{"headers"}.kind == JObject:
+        for name, value in payload{"headers"}:
+          if value.kind == JString and name.toLowerAscii() notin ["host", "content-length", "connection"]:
+            headers.add((name: name, value: value.getStr()))
+      var body = ""
+      let bodyBase64 = payload{"bodyBase64"}.getStr("")
+      if bodyBase64.len > 0:
+        body =
+          try:
+            decode(bodyBase64)
+          except CatchableError:
+            jsonResponse(request, Http400, %*{"detail": "Invalid bodyBase64"})
+            return
+      var timeoutMs = payload{"timeoutMs"}.getInt(0)
+      if timeoutMs <= 0:
+        timeoutMs = 30_000
+      timeoutMs = min(max(timeoutMs, 5_000), 300_000)
+      try:
+        let response = boundedRequestWithHeaders(url, httpMethod = httpMethod, body = body,
+          headers = headers, timeoutMs = timeoutMs, maxBytes = 10 * 1024 * 1024,
+          maxSeconds = timeoutMs.float / 1000.0 + 5.0)
+        var responseHeaders: mummy.HttpHeaders
+        responseHeaders["Content-Type"] = "application/octet-stream"
+        request.respond(HttpCode(response.code), responseHeaders, response.body)
+      except CatchableError as e:
+        request.respond(Http502, body = "Preview proxy failed: " & e.msg)
   )
 
   router.post("/api/frames/@id/upload_scenes", proc(request: Request) {.gcsafe.} =

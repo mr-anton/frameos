@@ -848,8 +848,11 @@ export const livePreviewLogic = kea<livePreviewLogicType>([
         // the fallback for a shell served without injected app config.
         proxyUrl = getBasePath() + '/api/store/preview-proxy'
       } else if (isFrameControlMode()) {
-        // The frame's own web server has no proxy endpoint — leave the
-        // preview direct-only rather than probing routes that don't exist.
+        // The frame's own web server proxies the preview's HTTP requests
+        // (web_routes' /api/scene_preview_proxy): it reaches what the frame
+        // reaches, and the worker's sync XHR carries the admin cookie to it.
+        proxyUrl = getBasePath() + '/api/scene_preview_proxy'
+        proxyFirst = true
       } else {
         try {
           proxyUrl = getBasePath() + (await projectApiPath(`/api/frames/${frameId}/scene_preview_proxy`))
