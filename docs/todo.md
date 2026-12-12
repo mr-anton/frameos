@@ -219,6 +219,20 @@ Android 7, armeabi-v7a) running the app as its home screen. Left:
   executing it from `files/` stops working at Android 10 (the doc's "Known
   limits").
 
+## The live preview: the wasm bundle in the app, always
+
+- **The live preview needs a bundle nobody ships**: the scene workspace's
+  preview worker loads `frameos-wasm` (`frameos.js`, `frameos.wasm`,
+  `preview-worker.js`) from `frontend/public/frameos-wasm`, and only
+  `frameos/tools/build_wasm.sh` writes it. A fresh checkout, another host or
+  a laptop without emscripten gets "Live preview worker failed to load. Is
+  the wasm bundle built?" instead of a preview. It should always be there in
+  the app: the bundle built once per release by CI and shipped with it (a
+  package the frontend installs, or a committed
+  `frontend/public/frameos-wasm` refreshed on each runtime change), with the
+  source build kept for the wasm tests alone (emsdk is pinned in the
+  `Dockerfile`; the laptop build of 2026-12-12 needed emsdk 6.0.2 by hand).
+
 ---
 
 ## Open questions (decisions, not code)
