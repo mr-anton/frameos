@@ -197,6 +197,15 @@ Android 7, armeabi-v7a) running the app as its home screen. Left:
   installing it: `su pm install` where there is root, `PackageInstaller` as a
   device owner, else a prompt) is not built, and so neither plane offers an
   update for an Android frame.
+- **HTTPS is not up until someone does it by hand**: a freshly installed
+  frame serves plain HTTP on `framePort` only; `httpsProxy` needs a
+  certificate and key in frame.json, and the app provisions neither. A frame
+  should serve HTTPS on 8443 with a self-signed certificate minted at
+  provisioning (its SAN the panel's LAN addresses, renewed when the address
+  changes), so the admin page is not in clear text on the LAN; today it takes
+  `openssl` on another machine and a `POST /api/frames/1` (done by hand on
+  DPF103 and DPF97, 2026-12-11; the self-signed certificate is a browser
+  warning until it is trusted).
 - **No plane knows it has an accelerometer**: the gestures reach scenes, but
   the event maps offer them only to a frame that reports `hardware.imu`
   (`frameHasAccelerometer`), and the Linux runtime reports none. The driver
