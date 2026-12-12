@@ -291,3 +291,45 @@ suite "streamDecodeInto: a progressive JPEG in strips":
       check "cannot be decoded from a stream" in e.msg
       check "memory budget" notin e.msg
     check rewinds == 1
+
+suite "decodeImageWithDisplayBounds: a refused whole decode degrades":
+  # fetchImage's host path decodes unbounded (maxEdge/maxPixels 0) and the
+  # whole-decode plan check refused a 3840px Commons JPEG on a 1 GB Android
+  # frame: the app got an error frame where a smaller picture would have
+  # fitted. The refusal must retry scaled down, like the into-target ladder.
+  const fixture = currentSourcePath().parentDir / "fixtures" / "progressive-480x720.jpg"
+  let encoded = readFile(fixture)
+
+  test "a decode within budget is untouched":
+    var data = encoded
+    let image = decodeImageWithDisplayBounds(data, maxEdge = 0, maxPixels = 0)
+    check image.width == 480
+    check image.height == 720
+    check data.len == 0
+
+  test "a budget refusal retries at a reduced size instead of raising":
+    availableRenderBytesOverride = 600_000
+    defer:
+      availableRenderBytesOverride = 0
+    var data = encoded
+    let image = decodeImageWithDisplayBounds(data, maxEdge = 0, maxPixels = 0)
+    check image.width < 480
+    check image.height < 720
+    check image[0, 0].a == 255
+    check data.len == 0
+
+  test "the original refusal stands when every rung is refused":
+    availableRenderBytesOverride = 10_000
+    defer:
+      availableRenderBytesOverride = 0
+    var data = encoded
+    try:
+      discard decodeImageWithDisplayBounds(data, maxEdge = 0, maxPixels = 0)
+      check false
+    except PixieError as e:
+      check "memory budget" in e.msg
+
+  test "non-budget errors still raise":
+    var data = "not an image"
+    expect PixieError:
+      discard decodeImageWithDisplayBounds(data, maxEdge = 0, maxPixels = 0)

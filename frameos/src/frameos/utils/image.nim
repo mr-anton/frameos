@@ -410,13 +410,57 @@ proc decodeImageWithDisplayBounds*(data: var string,
     dimensions = decodeImageDimensions(data)
   except PixieError:
     discard
-  if dimensions.width > 0 and dimensions.height > 0:
-    let target = displayDecodeDimensions(dimensions, maxEdge, maxPixels)
-    if target.width != dimensions.width or target.height != dimensions.height:
-      return decodeImageScaled(data, target.width, target.height)
+  try:
+    if dimensions.width > 0 and dimensions.height > 0:
+      let target = displayDecodeDimensions(dimensions, maxEdge, maxPixels)
+      if target.width != dimensions.width or target.height != dimensions.height:
+        return decodeImageScaled(data, target.width, target.height)
 
-  result = decodeImageWithFallback(data)
-  data = ""
+    result = decodeImageWithFallback(data)
+    data = ""
+  except PixieError as refusal:
+    # A blurrier picture beats an error frame (decodeIntoTargetWithDegrade):
+    # the unbounded whole decode fetchImage runs on a host refused a 3840px
+    # JPEG whole on a 1 GB Android frame, where a scaled decode fitted.
+    # Retry scaled down; the scaled decoders stream in bands, so a rung's
+    # plan is the target's channels plus a strip, not the source's planes.
+    if not refusal.msg.contains("memory budget") or
+        dimensions.width <= 0 or dimensions.height <= 0:
+      raise
+    let bounded = displayDecodeDimensions(dimensions, maxEdge, maxPixels)
+    var rung: tuple[width, height: int] = if bounded.width != dimensions.width or
+        bounded.height != dimensions.height:
+      (max(1, bounded.width div 2), max(1, bounded.height div 2))
+    else:
+      displayDecodeDimensions(dimensions)
+    var rungs: seq[tuple[width, height: int]] = @[]
+    for _ in 0 ..< 4:
+      if (rung.width < dimensions.width or rung.height < dimensions.height) and
+          rung notin rungs:
+        rungs.add(rung)
+      if rung.width == 1 and rung.height == 1:
+        break
+      rung = (max(1, rung.width div 2), max(1, rung.height div 2))
+    let body = data
+    for rung in rungs:
+      refreshDecodeBudget()
+      try:
+        result = decodeImageScaled(body, rung.width, rung.height)
+        # Silent on the panel, so say it in the log (the ladder's rule).
+        log(%*{
+          "event": "render:degraded",
+          "width": result.width,
+          "height": result.height,
+          "sourceWidth": dimensions.width,
+          "sourceHeight": dimensions.height,
+          "reason": refusal.msg,
+        })
+        data = ""
+        return result
+      except PixieError as retryRefusal:
+        if not retryRefusal.msg.contains("memory budget"):
+          raise
+    raise refusal
 
 when defined(frameosEmbedded):
   proc copyImageBuffer(data: pointer, len: int): string =
