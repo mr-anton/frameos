@@ -11,6 +11,7 @@ import pixie
 import frameos/js_runtime/app_runtime
 import frameos/types
 import frameos/values
+import ../../tests/repo_scenes
 
 const
   Repo = currentSourcePath().parentDir() / ".." / ".." / ".." / ".." / ".."
@@ -39,7 +40,7 @@ proc tilted(x, y, z: float) =
 proc noAccelerometer() =
   hasAccelerometer = false
 
-proc sample(name: string): JsonNode = parseJson(readFile(Samples / name / "scenes.json"))[0]
+proc sample(name: string): JsonNode = repoScenes(Samples / name / "scenes.json")[0]
 
 proc testLogger(config: FrameConfig): Logger =
   var logger = Logger(frameConfig: config, enabled: true)
@@ -58,7 +59,7 @@ type Run = object
   canvas: Image
 
 proc newRun(scene: JsonNode, id: string, width, height: int, device = "", state = %*{}): Run =
-  let keyword = scene["app"].getStr() # each of these samples is one app
+  let keyword = scene["nodes"][1]["data"]["keyword"].getStr()
   let app = scene["apps"][keyword]
   let config = FrameConfig(width: width, height: height, rotate: 0, scalingMode: "cover", debug: true,
     saveAssets: %*false, assetsPath: "/tmp", device: device)

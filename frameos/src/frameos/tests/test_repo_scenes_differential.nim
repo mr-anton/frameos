@@ -2,6 +2,7 @@ import std/[json, os, sets, strutils, tables]
 import pixie
 import ../interpreter
 import ../planner
+import ./repo_scenes
 
 # Bounded decodes are equivalent, not byte-identical; the pixel-exact A/B
 # runs with requestedBounds off (it has its own classified test).
@@ -21,26 +22,14 @@ import ../utils/memory
 
 const SamplesDir = "../repo/scenes/samples"
 
-# downloadUrl is deliberately NOT here: every sample that has one leaves its
-# url empty, which fails fast and deterministically
+# downloadUrl is deliberately NOT here: every sample but XKCD (excluded via
+# downloadImage) leaves its url empty, which fails fast and deterministically
 # — and that keeps the Calendar-family scenes, whose calendar -> render/image
 # edge (a JS app's SVG into the canvas) is exactly the fused generator this comparison wants to exercise.
 let networkApps = toHashSet([
   "downloadImage", "wikicommons",
   "frameOSGallery", "weather", "beRecycle", "unsplash", "immich",
   "googlePhotos", "openaiImage", "haSensor",
-  # the Unsplash image, Wikimedia Commons and OpenAI image samples' own apps,
-  # each the catalog's app as a module
-  "unsplashImage", "wikimediaCommons", "generatedImage",
-  # Message board (Unsplash, and a clock that moves) and Haiku of the hour
-  # (OpenAI's text and picture), the catalog's apps as modules of their own
-  "messageBoard", "haiku",
-  # the Split screen sample's grid: its cells are <Scene>s, two of them the
-  # gallery's (a scene node named its scene; a <Scene> is the app's own JSX)
-  "splitScreen",
-  # XKCD (xkcd.com's newest comic) and Split agenda (the gallery's photo
-  # beside the calendar), each one app
-  "xkcd", "splitAgenda",
   # the Chess puzzle sample's own JS app: Lichess's daily puzzle by default
   "lichessPuzzlePanel",
   # the Scene store sample's own JS app: the store's listing, with no host
@@ -51,7 +40,7 @@ let networkApps = toHashSet([
   "hackerNews",
   # the Weather, Bird field journal and Flights Above Me samples' own JS apps:
   # Open-Meteo, iNaturalist and OpenSky for the scenes' default places
-  "weatherPanels", "birdJournal", "flightRadar",
+  "weatherOpenMeteoJS", "birdJournal", "flightRadar",
   # the Archive films sample's own JS app: archive.org's search
   "archiveFilms",
   # the Transit departures samples' own JS app: TfL (London) answers with no
@@ -66,11 +55,8 @@ let networkApps = toHashSet([
   # places they look up (Weather year, then World clock, slipped past the
   # self-determinism bracket on CI, PR #1206, 2026-12-02); the Map sample's
   # tiles (maps.frameos.net) and The news, painted's BBC feed the same way
-  "weatherDial", "weatherHorizon", "weatherWords", "weatherWindow",
-  "weatherYearChart", "worldClock", "sunAndMoon", "weatherPainted",
-  "map", "newsPainted",
-  # the Github stars sample's own JS app: GitHub's API for the default repository
-  "githubStars"
+  "openMeteo", "weatherYear", "worldTimes", "placeLookup", "weatherPainter",
+  "map", "newsPainter"
 ])
 let hostOnlyApps = toHashSet(["chromiumScreenshot", "rstpSnapshot"])
 # Samples on the network whose app has a generic keyword, so networkApps
@@ -167,7 +153,7 @@ for kind, templateDir in walkDir(SamplesDir):
   if not fileExists(scenesPath):
     continue
   let templateName = templateDir.splitPath().tail
-  let inputs = parseInterpretedSceneInputs(readFile(scenesPath))
+  let inputs = parseInterpretedSceneInputs($repoScenes(scenesPath))
   var uploaded = initTable[SceneId, ExportedInterpretedScene]()
   for id, exported in buildInterpretedScenes(inputs):
     uploaded[id] = exported

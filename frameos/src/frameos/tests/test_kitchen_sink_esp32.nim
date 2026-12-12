@@ -6,6 +6,7 @@ import ../single_scene_host
 import ../types
 import ../js_runtime/app_runtime
 import ../utils/memory
+import ./repo_scenes
 
 # The Kitchen sink as a SenseCAP Indicator (ESP32-S3, 8 MB PSRAM, 480x480) runs
 # it: RGB565 in the panel's own buffer, the interpreters settled after every
@@ -26,7 +27,7 @@ let root = currentSourcePath().parentDir / ".." / ".." / ".." / ".."
 let kitchenSink = block:
   let raw = parseJson(readFile(root / "e2e" / "scenes" / "jsxSquareKitchenSink.json"))
   if raw.kind == JArray: raw[0] else: raw
-let topBar = parseJson(readFile(root / "repo" / "scenes" / "samples" / "Top bar layout" / "scenes.json"))[0]
+let topBar = repoScenes(root / "repo" / "scenes" / "samples" / "Top bar layout" / "scenes.json")[0]
 
 let config = FrameConfig(name: "sensecap", mode: "embedded", width: W, height: H, rotate: 0,
   scalingMode: "cover", debug: false, settings: %*{}, saveAssets: %*false,
@@ -202,16 +203,11 @@ suite "the sample":
   test "repo/scenes/samples/Kitchen sink is this scene, its clock not pinned":
     # The sample (on every frame's list, and in the playground) is the
     # snapshot's scene with the time left to the clock: one app, kept alike.
-    # The sample is written as that app (docs/scene-apps.md); the snapshot's
-    # is its graph, for the node whose config pins the clock.
-    let sample = parseJson(readFile(root / "repo" / "scenes" / "samples" / "Kitchen sink" / "scenes.json"))[0]
+    let sample = repoScenes(root / "repo" / "scenes" / "samples" / "Kitchen sink" / "scenes.json")[0]
     check sample["apps"] == kitchenSink["apps"]
     check sample["settings"] == kitchenSink["settings"]
-    check not sample.hasKey("nodes") and not sample.hasKey("edges")
-    var pinned = 0
-    for node in kitchenSink["nodes"]:
-      if node{"data", "keyword"}.getStr() == sample["app"].getStr():
-        check node{"data", "config"} == %*{"at": "2024-03-12T14:40:00"}
-        inc pinned
-    check pinned == 1
-    check kitchenSink["nodes"].len == 3 and kitchenSink["edges"].len == 2
+    check sample["edges"] == kitchenSink["edges"]
+    check sample["nodes"].len == kitchenSink["nodes"].len
+    for node in sample["nodes"]:
+      let config = node{"data", "config"}
+      check config.isNil or not config.hasKey("at")

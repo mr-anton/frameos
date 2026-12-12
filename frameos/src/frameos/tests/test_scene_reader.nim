@@ -11,6 +11,7 @@ import ../interpreter
 import ../scene_app
 import ../utils/json_depth
 import ../types
+import ./repo_scenes
 
 # ---- the reference: jsony and its hooks, as interpreter.nim had them ----
 
@@ -80,7 +81,7 @@ proc parseHook(s: string, i: var int, v: var Color) =
 
 proc jsonyRead(data: string): seq[FrameSceneInput] =
   result = data.fromJson(seq[FrameSceneInput])
-  # A scene that is one app (scene_app.nim; most samples are) is read as the
+  # A scene that is one app (scene_app.nim) is read as the
   # graph it stands for: the one thing the reader does that jsony never did.
   let raw = parseJson(data)
   for i in 0 ..< result.len:
@@ -165,7 +166,7 @@ proc sameScenes(a, b: seq[FrameSceneInput], where: string): bool =
 proc corpus(): seq[tuple[name, json: string]] =
   for path in walkDirRec("../repo/scenes"):
     if path.extractFilename == "scenes.json":
-      result.add((path, readFile(path)))
+      result.add((path, repoScenes(path).pretty))
   for path in walkDir("../e2e/scenes"):
     if path.path.endsWith(".json"):
       let text = readFile(path.path)
