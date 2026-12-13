@@ -476,7 +476,8 @@ for the two Spectra boards most of the bench work runs on:
   days on USB; driven low, STAT went low at once and the cell rose to
   3768 mV and 32% in twenty minutes. Seeed set the gauge up in tenths (a
   100 mΩ sense resistor, `design=7500mAh` for the 750 mAh cell), so its
-  `current` reads ten times the milliamps: 5860 while charging at 586 mA.
+  current register reads ten times the milliamps, 5860 while charging at
+  586 mA, and `fos_gauge_read` divides it.
   The LSM6DS3TR-C IMU (0x6a) and the SHT40 are
   found and reported, not read. The sensor bus's SCL is GPIO0, a strapping
   pin: the bus's pull-ups keep it high across a reset. Seeed notes the SD
@@ -694,13 +695,18 @@ controller, as does the original M5Paper's ESP32 (not an S3) with an IT8951.
 ## First boot and provisioning
 
 Unprovisioned devices start a captive portal: join the `FrameOS-XXXX` Wi-Fi network
-and any page redirects to the setup form (Wi-Fi, backend URL, frame ID/API key,
-panel, render mode). A board flashed from a FrameOS backend or the cloud is
+and any page redirects to the setup page: the network, picked from the ones in
+range (`fos_wifi_start_portal` scans as the hotspot comes up, before a phone is
+on it), its password, Connect. Everything else it can set (backend URL, frame
+ID and API key, panel, pins, SD card, HTTPS, the page's login) is folded under
+"More settings", and the scenes under "Scenes" off the hotspot alone. It is
+2.4 KB gzipped: keep what is added to it behind a fold, and small. A board flashed from a FrameOS backend or the cloud is
 provisioned over the USB console instead (below) and never sees the portal;
 the frame's HTTPS certificate — the same per-frame material the Linux
 runtime serves with OpenSSL — arrives with its first `/embedded/settings` pull.
 
-A **touch board** (a touch panel found at boot: the SenseCAP Indicator's and
+A **touch board** (a touch panel found at boot, which a board that should have
+one is asked twice for, seconds apart: the SenseCAP Indicator's and
 the Sunton's LCDs, and the fast e-paper of the reTerminal Sticky and E1003,
 `fos_wake_wifi_plan` in `fos_wake.c`, `touch_setup` in `main.c`) never opens
 the portal and never holds its first picture for Wi-Fi: it starts its scenes
@@ -1339,7 +1345,8 @@ per 900 s, with the radio listening the whole time. Three things changed:
   disabled for the whole wake (~80-100 mA on an S3); DTIM-paced listening
   costs a little throughput and a few ms of latency, which a frame that spends
   its wake dithering and waiting on BUSY never notices. Stay-connected frames
-  keep power save off for their local HTTP API.
+  keep power save off for their local HTTP API, but not while they run on
+  their cell (docs/idle-power.md).
 - **No SNTP wait on a deep-sleep wake.** The RTC keeps the clock through the
   sleep (and the wake timer runs on the same oscillator, so the wake-check
   bookkeeping agrees with it); SNTP now corrects it in the background instead
@@ -1555,7 +1562,10 @@ could only be changed over the console.
 The generic image boots every board at 160 MHz. `cpu_mode` decides whether
 `main.c` moves it to 240 at boot: `battery` keeps 160, `performance` goes to
 240, and `auto` (the default) goes to 240 on an RGB LCD or once a touch panel
-answers, and stays at 160 on any other board. Set it with `set cpu_mode
+answers, and stays at 160 on any other board. That is the clock code runs
+at: with nothing to run an S3 waits at 80 MHz, but on an RGB LCD and under
+`performance` (docs/idle-power.md has why, what it saves and what else a
+waiting frame has powered). Set it with `set cpu_mode
 battery|performance|auto` (next boot), "Processor speed" under the frame's
 Power settings (`cpuMode` on the backend's settings pull, `cpu_mode` on the
 cloud's `set_settings`, firmware 2026.11.7+; the device reboots to take it).
@@ -1566,15 +1576,15 @@ Why battery is the default on e-paper, the reTerminal E1002 being the case
 that decided it: a wake is mostly waiting, not computing. The Spectra 6
 refresh takes about 20 s, and Wi-Fi, the cloud round trips and the settle
 before sleep add more, while the render and dither are a few seconds of real
-work. The S3 idles through those waits at whatever clock it runs, and idling
+work. The S3 idled through those waits at whatever clock it ran, and idling
 at 240 MHz draws roughly 5 mA more than at 160 (the datasheet's modem-sleep
-figures, about 33 against 28 mA with both cores waiting). At 240 the render
-work itself is about a third shorter and costs a little less energy, which
-wins back part of it. Put together, an estimate, not a measurement: a frame
-that deep-sleeps and refreshes every 15 minutes loses roughly 5 to 10% of its
-battery life at 240, and one that stays awake on battery more, closer to
-15%. An LCD or a touch panel is a screen someone is looking at, where a
-third off every render matters more, so `auto` gives those 240.
+figures, about 33 against 28 mA with both cores waiting). An estimate from
+then, not a measurement: 5 to 10% of the battery of a frame that deep-sleeps
+and refreshes every 15 minutes, and closer to 15% of one that stays awake on
+it. Since the chip waits at 80 whatever it runs at, 240 costs a battery only
+while code runs, which it does a third shorter. An LCD or a touch panel is a
+screen someone is looking at, where a third off every render matters more, so
+`auto` gives those 240.
 
 The same setting on a Raspberry Pi (2026.11.15+) picks the kernel's CPU
 frequency governor instead, live and with no restart: `battery` is
@@ -2252,13 +2262,21 @@ console has no flow control, and a slot file made while bytes come (a
 second on a 24 MB `/state`) would overrun the UART's buffer. A board that
 cannot take a set whole answers before READY (`bad upload length`: firmware
 before 2026-12-05, which held 512 KB of JSON at most, or more deflated bytes
-than it holds; `no room on /state`), and the page sends it in batches of
+than it holds; `no room on /state`; `store-busy`, a combined payload not
+split yet), and the page sends it in batches of
 512 KB of JSON: the first (`set`) replaces the set, the rest (`put`) are
 added to it as one change each, written the way a whole set is
 (`fos_scene_store_add_set`: unnamed slots, the index once). The board
 inflates with the ROM's tinfl and the stream's Adler-32 checks what came
 over the cable; firmware before it answers `unknown subcommand` before
-READY, and the page sends `upload-scenes` and a `scene-put` a scene. Scene
+READY, and the page sends `upload-scenes` and a `scene-put` a scene. A set
+goes over whatever the store still has to apply: a board flashed again keeps
+its `/state` (the image ends before it) but not its settings, so it waits out
+the Wi-Fi portal with the set from before never applied. 2026.12.2 answers
+every whole set `store-busy` there, after all of its bytes (2026-12-12); the
+page sends that board batches. While the store takes a whole set the board
+prints `__FRAMEOS_USB_PROGRESS__ scenes-deflated <inflated bytes stored>` a
+32 KB window, which the page's bar follows once everything is sent. Scene
 JSON deflates to between a third and a quarter, and the console reads 11.5
 KB a second at 115200 baud: every sample (105 scenes, 4.2 MB) went onto a
 reTerminal Sticky in 302 s, 100 s of it on the cable and most of the rest

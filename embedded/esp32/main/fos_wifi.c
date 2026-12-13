@@ -1,4 +1,5 @@
 #include "fos_wifi.h"
+#include "fos_wake.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -234,22 +235,33 @@ static void disable_power_save(void)
  * of the energy such a wake costs. WIFI_PS_MIN_MODEM keeps it in the AP's
  * DTIM cadence instead (~20 mA idle) and costs a little throughput and a
  * few ms of latency — the right trade while the CPU spends 20 s dithering
- * and 30 s waiting on BUSY. Stay-connected frames keep the old behaviour:
- * their local HTTP API and the workspace's live preview want the latency. */
+ * and 30 s waiting on BUSY. A stay-connected frame on USB keeps the old
+ * behaviour: its local HTTP API and the workspace's live preview want the
+ * latency. On its cell it listens like a sleeper: awake around the clock, the
+ * open receiver was most of what it drew (docs/idle-power.md). */
+static bool s_on_battery = false;
+
 static void apply_power_save_policy(void)
 {
-    fos_config_t *config = fos_config();
-    bool sleeps = config->deep_sleep || config->deep_sleep_on_battery;
-    if (!sleeps) {
+    const fos_config_t *config = fos_config();
+    if (!fos_wake_radio_rests(config->deep_sleep || config->deep_sleep_on_battery, s_on_battery)) {
         disable_power_save();
         return;
     }
     esp_err_t err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "wifi modem sleep enabled (deep-sleep frame)");
+        ESP_LOGI(TAG, "wifi modem sleep enabled");
     } else {
         ESP_LOGW(TAG, "failed to enable wifi modem sleep: %s", esp_err_to_name(err));
     }
+}
+
+void fos_wifi_set_on_battery(bool on_battery)
+{
+    if (on_battery == s_on_battery) return;
+    s_on_battery = on_battery;
+    /* Before the station is up its start applies it. */
+    if (s_state == FOS_WIFI_CONNECTED) apply_power_save_policy();
 }
 
 static void portal_exit_task(void *arg);
@@ -513,7 +525,7 @@ bool fos_wifi_join_reason_auth(uint8_t reason)
            reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT || reason == WIFI_REASON_802_1X_AUTH_FAILED;
 }
 
-/* --- the scan the frame settings run --- */
+/* --- the scan the frame settings and the setup hotspot run --- */
 
 static void scan_task(void *arg)
 {
@@ -557,9 +569,10 @@ static void scan_task(void *arg)
         }
     }
     /* Back on to the network, the one it left for the scan or one it lost
-     * during it (scan_only held that reconnect too). */
-    if (fos_config()->wifi_ssid[0] && s_state != FOS_WIFI_CONNECTED && !s_portal_active) {
-        s_state = FOS_WIFI_CONNECTING;
+     * during it (scan_only held that reconnect too), and the one the setup
+     * hotspot keeps trying. */
+    if (fos_config()->wifi_ssid[0] && s_state != FOS_WIFI_CONNECTED && (!s_portal_active || s_portal_sta_retry)) {
+        if (!s_portal_active) s_state = FOS_WIFI_CONNECTING;
         s_retries = 0;
         esp_wifi_connect();
     }
@@ -798,6 +811,9 @@ esp_err_t fos_wifi_start_portal(void)
     }
     s_dns_hijack_run = true;
     xTaskCreate(dns_hijack_task, "fos_dns", 3072, NULL, 5, NULL);
+    /* The networks in range, for the setup page: now, before a phone is on
+     * the hotspot, whose radio leaves its channel for the scan. */
+    fos_wifi_scan_start();
     ESP_LOGI(TAG, "provisioning portal up: ssid=%s ip=%s", s_ap_ssid, s_ip);
     return ESP_OK;
 }

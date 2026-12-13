@@ -644,6 +644,8 @@ void app_main(void)
      * (the SenseCAP Indicator's took ~3.8 s at 160, 2026-10-25). A touch
      * board goes to 240 too, below, once its controller answers. */
     if (fos_display_is_lcd() || config->cpu_mode == FOS_CPU_PERFORMANCE) cpu_for_mode(config, false);
+    /* And waits at 80 from here on, where it ever waits (docs/idle-power.md). */
+    fos_cpu_set_idle_mhz(fos_config_idle_mhz(config->cpu_mode, fos_display_is_rgb()));
 
     /* Not where the pin is wired to something else (heartbeat_pin_free), nor
      * on an RGB LCD, whose pixel clock is GPIO21 (the SenseCAP Indicator):
@@ -794,6 +796,12 @@ void app_main(void)
      * wait, and a join that does not come opens no hotspot: the frame draws
      * and sleeps again. With no network saved it opens the frame page when it
      * has no scene to show (fos_wake_wifi_plan). */
+    /* A board with a touch panel that did not answer as the display came up
+     * is asked once more, seconds later: taken for a board without one it
+     * would open the hotspot, and have no touch until the next restart. */
+    if (!fos_touch_present() && config->touch_pins.sda >= 0 && fos_touch_start() == ESP_OK) {
+        ESP_LOGW(TAG, "touch panel answered at the second try");
+    }
     bool woke_by_timer = esp_reset_reason() == ESP_RST_DEEPSLEEP &&
                          esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
     fos_wake_wifi_t wifi_plan = fos_wake_wifi_plan(fos_touch_present(), fos_display_is_lcd(), woke_by_timer,

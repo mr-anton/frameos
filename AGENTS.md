@@ -458,6 +458,10 @@
   (`frameSettingsRead` / `Apply` / `Action`): the ESP32's
   `main/fos_frame_settings.c` (via `embedded_runtime.nim`) and the Pi's
   `frameos/frame_settings_linux.nim` (portal Wi-Fi code on its own thread).
+  The screens a frame shows with no scene of its own lead there by a button
+  where something can tap it (`utils/status_screen.nim` draws them,
+  `frameos/status_buttons.nim` is what they do): the status screen's Settings
+  beside Scenes, and the Pi's setup hotspot's "Set up Wi-Fi here".
   Words go in the scene, never in a host. Its buttons send the contract's
   device commands from the origin `panel`. A touch frame boots without
   waiting for its network and never opens a hotspot in its scene's place: the
@@ -646,6 +650,18 @@
   their tests. The shell's C calls ROM and IRAM through flash veneers
   (`main/fos_veneers.h`): a file with `IRAM_ATTR` code stays out of it
   (`test_esp32_veneers.py`).
+
+## What a waiting ESP32 draws: `docs/idle-power.md`
+
+- An ESP32-S3 waits at 80 MHz and runs at `cpu_mode`'s clock: ESP-IDF's power
+  management moves between the two (`main/fos_cpu.c`), so code never asks for
+  the clock before it works. An RGB LCD keeps one clock, and 80 is the floor
+  because below it the APB clock moves: what runs off that (PWM, I2S at the
+  register layer, DMA from PSRAM) would need a lock first.
+- A chip that only works now and then is powered down between (the ES7210
+  microphone ADC, ~19 mA when left on), and whatever is on in a deep sleep is
+  in that doc's table: a new one goes in it, with its datasheet's number. The
+  radio rests on the cell (`fos_wake_radio_rests`), never on USB.
 
 ## One scene at a time on the ESP32: `embedded/esp32/README.md` "Scene storage"
 
@@ -1830,6 +1846,21 @@
   never carries `cloud_url` / `claim_token`: a board joins the cloud from the
   cloud's flasher. Backend-only by nature (the cloud is always a secure page).
 
+- **What a new frame starts with is asked twice, with one list**
+  (`cloud-frontend/src/components/SceneChecklist.tsx`): the flasher's samples
+  over the cable, and on the cloud's Add frame the store's scenes by id on the
+  claim token (`scene_ids`, `starterScenes.ts`, installed by
+  `frame-provisioning.ts` as the frame enrolls; docs/cloud-frames.md "A3").
+
+## Publishers: `cloud/docs/operational-runbooks.md` "Publisher Badges"
+
+- A publisher's name links to `/publishers/<account id>` wherever the store
+  names one (`PublisherName.tsx`, the scene page), with the badge an operator
+  gave beside it. The kinds are one table, `frontend/src/utils/publisherBadge.ts`,
+  read by every plane's tiles through the store index (`authorUrl`,
+  `authorBadge`); a new kind is a row there. The page shows the name, the badge
+  and what is public of their scenes, never an address or the account's age.
+
 ## The playground: `cloud/docs/playground.md`
 
 - `playground.frameos.net` is a page of auth-web (`app/playground`,
@@ -1917,7 +1948,7 @@
 - `frameos/` – Nim-based runtime for devices, containing system drivers, Nim app definitions, and assets compiled into the on-device application. Nim apps live in `src/apps`; repo-provided JavaScript app templates live outside the runtime under `repo/apps/<folder>/<app>`, the folder naming what the app returns (`image`, `text`, `json`, `logic`). Entry point `src/frameos.nim` is a small CLI (see "Device runtime" below); `make build` writes the binary to the gitignored `frameos/build/frameos`.
 - `e2e/` – The end-to-end suites: the scene-renderer snapshot harness (`e2e/run`, `e2e/snapshots`), the Playwright frontend suite (`e2e/frontend-visual`, incl. the cloud `/frames` specs) and the opt-in real-SSH deploy test (`e2e/deploy`). `e2e/README.md` describes each, how CI runs them and which snapshots CI commits itself.
 - `embedded/` – The ESP32 firmware (`embedded/esp32`, ESP-IDF + the Nim runtime compiled to C) and the Pico W / Pico 2 W thin client (`embedded/pico`, pico-sdk C; Pimoroni Inky Frames). Neither control plane builds firmware: both flash signed release images (a Pico's is a `.uf2` dragged onto the BOOTSEL drive, then provisioned over the same `usb_api` console as an ESP32). The Pico is a thin client by hardware — its PSRAM cannot be memory-mapped — so a plane renders for it. The cloud renders for thin clients (an ESP32-C3 links to it), but the Pico's firmware has no cloud client yet, so the self-hosted backend is its only plane for now (`embedded/pico/README.md` "Limitations", `docs/embedded-todo.md`). The IDF-free ESP32 modules have host tests (`embedded/esp32/main/tests`, see that README's Layout); the Pico's SDK-free modules have theirs in `embedded/pico/tests` (`make -C embedded/pico/tests`). The ESP32-S31 (the Espressif ESP-Mosaico, image `esp32-s31-generic`) is the one chip on ESP-IDF 6.1.1, a preview target built in Espressif's own image with a component lock of its own (README "Toolchain"), and its USB-C is the chip's OTG port: FrameOS's console and the ROM's download mode are two USB devices, so every browser flasher asks for the port again at each change (`s31DownloadPort.ts`, `askForPortAgain`, `PortAgainPrompt.tsx`). `'esp32-s31'` starts with `'esp32-s3'`: tell chips apart with `releaseChip` / `releasePlatformChip`, never a prefix.
-- `android-frame/` – The Android frame: an app (`net.frameos.frame`, "FrameOS Frame"; "FrameOS" alone is kept for a control-panel app) that runs the bionic FrameOS runtime as its child and is the panel, touch and accelerometer for it (`docs/android-frame.md`). Every release publishes one APK per ABI (`ci-build.sh`, the release's `build-android-frame` job) and builds Google Play's App Bundle from the same runtimes (`build-android-bundle`: signed with the upload key, a workflow artifact the owner uploads, `continue-on-error` so Play never holds a release; docs "Google Play"); its runtime is the Linux one built for `--os:android`, so frame-facing work reaches it with no plane of its own. A new FrameOS is a new APK: neither plane offers it an update (`isAndroidFrame`).
+- `android-frame/` – The Android frame: an app (`net.frameos.frame`, "FrameOS Frame"; "FrameOS" alone is kept for a control-panel app) that runs the bionic FrameOS runtime as its child and is the panel, touch and accelerometer for it (`docs/android-frame.md`). Every release publishes one APK per ABI (`ci-build.sh`, the release's `build-android-frame` job) and builds Google Play's App Bundle from the same runtimes (`build-android-bundle`: signed with the upload key, a workflow artifact the owner uploads, `continue-on-error` so Play never holds a release; docs "Google Play"); its runtime is the Linux one built for `--os:android`, so frame-facing work reaches it with no plane of its own. A new FrameOS is a new APK: neither plane offers it an update (`isAndroidFrame`). A backend reaches it over its admin API alone, though its row says `rpios` (`frame_has_shell_access`, `is_android_frame`), and never writes its `rotate`, which is the app's.
 - `ios/` – The native iOS app (SwiftUI) for both control planes; `docs/ios-app.md` is how it stays in step with the SPA, `ios/README.md` how to build it.
 - `cloud/` – FrameOS Cloud: the hosted service (Next.js + Drizzle/Postgres) behind `cloud.frameos.net` and `scenes.frameos.net` (legacy `account.frameos.net` redirects) — accounts, device/backend linking, and the scene store. Part of the monorepo's single pnpm workspace (one root lockfile, Turborepo builds); run pnpm commands from `cloud/`, see `cloud/README.md` and `cloud/docs/cloud-frames.md`. CI runs via `.github/workflows/cloud-ci.yml`.
 - Supporting files at the root include the Docker configuration (`Dockerfile`, `docker-compose.yml`, `docker-entrypoint.sh`), the install/setup scripts under `scripts/`, and the version metadata (`versions.json`, `project-folders.json`, `buildroot-images.json`, `cross-toolchain-images.json`) for packaging and deployment. There is no Procfile any more.
