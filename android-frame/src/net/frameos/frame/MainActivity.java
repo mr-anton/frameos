@@ -329,7 +329,7 @@ public class MainActivity extends Activity {
                     try {
                         Provision.writeConfig(files, panelWidth(), panelHeight(),
                                 java.util.TimeZone.getDefault().getID(), adminPassword(),
-                                Provision.deviceName(this));
+                                Provision.deviceName(this), Provision.lanAddress(this));
                     } catch (Exception e) {
                         Log.e(TAG, "frame.json: " + e);
                         provisionStatus = "no config: " + e;
@@ -363,6 +363,8 @@ public class MainActivity extends Activity {
                                     prefs.getString("syncedName", "")))
                             .putString("syncedTimeZone", Provision.syncTimeZone(files, zone,
                                     prefs.getString("syncedTimeZone", "")))
+                            .putString("syncedFrameHost", Provision.syncHost(files,
+                                    Provision.lanAddress(this)))
                             .apply();
                 } catch (Exception e) {
                     Log.w(TAG, "frame.json sync: " + e);
