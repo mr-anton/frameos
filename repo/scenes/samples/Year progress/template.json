@@ -1,6 +1,6 @@
 {
   "name": "Year progress / memento mori",
-  "description": "The year as a grid of dots, or your life in weeks as a memento mori calendar.",
+  "description": "The year as a grid of days or a spiral from the centre (optionally coloured as a gradient across the year), or your life in weeks as a memento mori calendar.",
   "config": null,
   "image": "./image.jpg",
   "imageWidth": 800,

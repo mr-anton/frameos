@@ -1,7 +1,7 @@
 {
   "name": "Year progress poster",
   "category": "data",
-  "description": "Adaptive year-progress and memento-mori dot-grid poster.",
+  "description": "Adaptive year-progress and memento-mori poster, as a grid of days or a spiral from the centre, with an optional hue gradient across the year.",
   "version": "1.0.0",
   "fields": [
     {
@@ -19,6 +19,44 @@
         "life"
       ],
       "value": "year"
+    },
+    {
+      "name": "layout",
+      "type": "select",
+      "label": "Layout",
+      "value": "grid",
+      "options": [
+        {
+          "value": "grid",
+          "label": "Grid"
+        },
+        {
+          "value": "spiral",
+          "label": "Spiral"
+        }
+      ]
+    },
+    {
+      "name": "lifeUnit",
+      "type": "select",
+      "label": "Life unit",
+      "value": "weeks",
+      "options": [
+        {
+          "value": "weeks",
+          "label": "Weeks"
+        },
+        {
+          "value": "days",
+          "label": "Days"
+        }
+      ]
+    },
+    {
+      "name": "gradient",
+      "type": "boolean",
+      "label": "Year gradient",
+      "value": "false"
     },
     {
       "name": "birthDate",
@@ -193,5 +231,8 @@
       "type": "image"
     }
   ],
-  "permissions": []
+  "permissions": [],
+  "events": [
+    "tap"
+  ]
 }

@@ -25,6 +25,53 @@
         "persist": "disk"
       },
       {
+        "name": "layout",
+        "type": "select",
+        "label": "Layout",
+        "description": "Grid: a row or column a month for the year, weeks in a lattice for a life. Spiral: days from January 1st at the centre, or weeks from birth, on one continuous spiral.",
+        "value": "grid",
+        "options": [
+          {
+            "value": "grid",
+            "label": "Grid"
+          },
+          {
+            "value": "spiral",
+            "label": "Spiral"
+          }
+        ],
+        "access": "public",
+        "persist": "disk"
+      },
+      {
+        "name": "lifeUnit",
+        "type": "select",
+        "label": "Life unit",
+        "description": "In life mode, one dot a week (the classic memento mori) or one dot a day, a much finer calendar.",
+        "value": "weeks",
+        "options": [
+          {
+            "value": "weeks",
+            "label": "Weeks"
+          },
+          {
+            "value": "days",
+            "label": "Days"
+          }
+        ],
+        "access": "public",
+        "persist": "disk"
+      },
+      {
+        "name": "gradient",
+        "type": "boolean",
+        "label": "Year gradient",
+        "description": "Colour the days by where they fall in the year, a smooth hue circle from January to December, instead of the theme's two dot colours. Tap the poster to toggle it.",
+        "value": "false",
+        "access": "public",
+        "persist": "disk"
+      },
+      {
         "name": "birthDate",
         "type": "date",
         "label": "Birth date",
@@ -243,7 +290,7 @@
         "origin": "scene-local/yearProgressPoster",
         "name": "Year progress poster",
         "category": "data",
-        "description": "Adaptive year-progress and memento-mori dot-grid poster.",
+        "description": "Adaptive year-progress and memento-mori poster, as a grid of days or a spiral from the centre, with an optional hue gradient across the year.",
         "version": "1.0.0",
         "fields": [
           {
@@ -261,6 +308,44 @@
               "life"
             ],
             "value": "year"
+          },
+          {
+            "name": "layout",
+            "type": "select",
+            "label": "Layout",
+            "value": "grid",
+            "options": [
+              {
+                "value": "grid",
+                "label": "Grid"
+              },
+              {
+                "value": "spiral",
+                "label": "Spiral"
+              }
+            ]
+          },
+          {
+            "name": "lifeUnit",
+            "type": "select",
+            "label": "Life unit",
+            "value": "weeks",
+            "options": [
+              {
+                "value": "weeks",
+                "label": "Weeks"
+              },
+              {
+                "value": "days",
+                "label": "Days"
+              }
+            ]
+          },
+          {
+            "name": "gradient",
+            "type": "boolean",
+            "label": "Year gradient",
+            "value": "false"
           },
           {
             "name": "birthDate",
