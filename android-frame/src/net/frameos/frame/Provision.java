@@ -3,9 +3,14 @@ package net.frameos.frame;
 import android.content.Context;
 import android.os.Build;
 import android.provider.Settings;
+import android.net.wifi.WifiManager;
 import android.util.Log;
 
 import java.io.File;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.util.Enumeration;
 import java.io.FileOutputStream;
 
 /**
@@ -26,22 +31,22 @@ final class Provision {
 
     /** Writes boot/frame.json: this panel, no control plane yet. */
     static void writeConfig(File files, int width, int height, String timeZone,
-                            String adminPassword, String name) throws Exception {
+                            String adminPassword, String name, String frameHost) throws Exception {
         File boot = new File(files, "boot");
         if (!boot.isDirectory() && !boot.mkdirs()) throw new Exception("no " + boot);
         File assets = new File(files, "assets");
         assets.mkdirs();
         try (FileOutputStream out = new FileOutputStream(new File(boot, "frame.json"))) {
-            out.write(frameJson(assets, width, height, timeZone, adminPassword, name)
+            out.write(frameJson(assets, width, height, timeZone, adminPassword, name, frameHost)
                     .getBytes("UTF-8"));
         }
         Log.i(TAG, "frame.json: " + width + "x" + height);
     }
 
     static String frameJson(File assets, int width, int height, String timeZone,
-                            String adminPassword, String name) {
+                            String adminPassword, String name, String frameHost) {
         return "{\n"
-                + "  \"frameHost\": \"127.0.0.1\",\n"
+                + "  \"frameHost\": \"" + (frameHost == null || frameHost.isEmpty() ? "127.0.0.1" : frameHost) + "\",\n"
                 // What the frame calls itself on its own page and to a plane it
                 // is linked to (a Pi has its hostname here).
                 + "  \"name\": " + jsonString(name) + ",\n"
@@ -63,6 +68,65 @@ final class Provision {
                 + "  \"frameAdminAuth\": {\"enabled\": true, \"user\": \"admin\", "
                 + "\"pass\": " + jsonString(adminPassword) + "}\n"
                 + "}\n";
+    }
+
+    /**
+     * This device's LAN IPv4 address — the address a phone (or a backend)
+     * actually reaches it at, whatever name it registered with the router
+     * under (on stock Android an unreadable {@code android-<serial>}). Null
+     * when no IPv4 is up yet.
+     */
+    static String lanAddress(Context context) {
+        try {
+            WifiManager wifi = (WifiManager) context.getSystemService(Context.WIFI_SERVICE);
+            if (wifi != null && wifi.isWifiEnabled()) {
+                int ip = wifi.getConnectionInfo().getIpAddress();
+                if (ip != 0) {
+                    return (ip & 0xff) + "." + ((ip >> 8) & 0xff) + "." + ((ip >> 16) & 0xff)
+                            + "." + ((ip >> 24) & 0xff);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
+            while (ifs.hasMoreElements()) {
+                NetworkInterface ni = ifs.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                        return addr.getHostAddress();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * `frameHost` is this device's current LAN address, rewritten at every
+     * app start before the runtime reads the file — a DHCP change or a
+     * network move is picked up at the next launch, and links the runtime
+     * hands out (the control QR) always name the address the frame is on
+     * now. A host handed in from the admin is overwritten by the next
+     * launch: the address is a fact of the network, not a setting.
+     * Provisioning writes 127.0.0.1 here only until this runs (it runs in
+     * the same start); with no address up yet the file keeps what it had.
+     */
+    static String syncHost(File files, String host) throws Exception {
+        File config = new File(files, "boot/frame.json");
+        if (!config.isFile()) return host;
+        org.json.JSONObject json = new org.json.JSONObject(readText(config));
+        String current = json.optString("frameHost", "").trim();
+        if (host == null || host.trim().isEmpty()) return current;
+        if (current.equals(host)) return host;
+        json.put("frameHost", host);
+        writeJson(config, json);
+        Log.i(TAG, "frame.json: host " + host);
+        return host;
     }
 
     private static String jsonString(String value) {

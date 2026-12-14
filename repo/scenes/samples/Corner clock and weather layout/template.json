@@ -1,0 +1,10 @@
+{
+  "name": "Corner clock and weather layout",
+  "description": "A Frameo-style widget in the top-right corner over each scene: large white time, then the date, a weather icon and the temperature, with no box around it. Show clock, date and weather can each be turned off in the layout's settings.",
+  "config": null,
+  "image": "./image.jpg",
+  "imageWidth": 800,
+  "imageHeight": 480,
+  "scenes": "./scenes.json",
+  "frameosVersion": "2026.11.5"
+}
