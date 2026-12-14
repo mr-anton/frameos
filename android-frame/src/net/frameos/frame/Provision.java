@@ -7,11 +7,11 @@ import android.net.wifi.WifiManager;
 import android.util.Log;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.util.Enumeration;
+import java.io.FileOutputStream;
 
 /**
  * The one thing a new frame needs: boot/frame.json. The runtime is a native

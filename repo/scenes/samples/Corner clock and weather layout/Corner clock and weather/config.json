@@ -1,0 +1,14 @@
+{
+  "name": "Corner clock & weather",
+  "category": "data",
+  "description": "A Frameo-style clock, date and weather widget in the top-right corner over each scene it wraps: large white time, then the date, a weather icon and the temperature.",
+  "version": "1.0.0",
+  "fields": [],
+  "output": [
+    {
+      "name": "image",
+      "type": "image"
+    }
+  ],
+  "permissions": []
+}

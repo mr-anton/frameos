@@ -1,0 +1,152 @@
+[
+  {
+    "id": "layout-corner-clock-weather",
+    "name": "Corner clock & weather",
+    "settings": {
+      "category": "Single app layouts",
+      "execution": "interpreted",
+      "refreshInterval": 1,
+      "backgroundColor": "#000000",
+      "isLayout": true,
+      "icon": "M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z"
+    },
+    "fields": [
+      {
+        "name": "location",
+        "type": "string",
+        "label": "Location",
+        "value": "Moscow",
+        "access": "public",
+        "persist": "disk"
+      },
+      {
+        "name": "showTime",
+        "type": "boolean",
+        "label": "Show clock",
+        "value": "true",
+        "access": "public",
+        "persist": "disk"
+      },
+      {
+        "name": "showDate",
+        "type": "boolean",
+        "label": "Show date",
+        "value": "true",
+        "access": "public",
+        "persist": "disk"
+      },
+      {
+        "name": "showWeather",
+        "type": "boolean",
+        "label": "Show weather",
+        "value": "true",
+        "access": "public",
+        "persist": "disk"
+      },
+      {
+        "name": "use24h",
+        "type": "boolean",
+        "label": "Use 24-hour format",
+        "value": "false",
+        "access": "public",
+        "persist": "disk"
+      },
+      {
+        "name": "language",
+        "type": "select",
+        "label": "Language",
+        "value": "en",
+        "access": "public",
+        "persist": "disk",
+        "options": [
+          { "value": "en", "label": "English" },
+          { "value": "ru", "label": "Русский" }
+        ]
+      },
+      {
+        "name": "corner",
+        "type": "select",
+        "label": "Corner",
+        "value": "top-right",
+        "access": "public",
+        "persist": "disk",
+        "options": [
+          { "value": "auto", "label": "Auto (move between corners)" },
+          { "value": "top-right", "label": "Top right" },
+          { "value": "top-left", "label": "Top left" },
+          { "value": "bottom-right", "label": "Bottom right" },
+          { "value": "bottom-left", "label": "Bottom left" }
+        ]
+      },
+      {
+        "name": "cornerRotateEverySeconds",
+        "type": "integer",
+        "label": "Move between corners every (seconds)",
+        "value": "3600",
+        "access": "public",
+        "persist": "disk"
+      }
+    ],
+    "apps": {
+      "cornerClockWeather": {
+        "name": "Corner clock & weather",
+        "category": "data",
+        "description": "A Frameo-style clock, date and weather widget in the top-right corner over each scene it wraps: large white time, then the date, a weather icon and the temperature.",
+        "version": "1.0.0",
+        "fields": [],
+        "output": [
+          {
+            "name": "image",
+            "type": "image"
+          }
+        ],
+        "sources": {
+          "config.json": "./Corner clock and weather/config.json",
+          "app.tsx": "./Corner clock and weather/app.tsx"
+        },
+        "origin": "cornerClockWeather"
+      }
+    },
+    "nodes": [
+      {
+        "id": "render-event",
+        "type": "event",
+        "position": { "x": 0, "y": 0 },
+        "data": { "keyword": "render" }
+      },
+      {
+        "id": "chrome",
+        "type": "app",
+        "position": { "x": 300, "y": -190 },
+        "data": { "keyword": "cornerClockWeather", "config": {} }
+      },
+      {
+        "id": "draw",
+        "type": "app",
+        "position": { "x": 300, "y": 0 },
+        "data": {
+          "keyword": "render/image",
+          "config": { "placement": "stretch", "blendMode": "normal" }
+        }
+      }
+    ],
+    "edges": [
+      {
+        "id": "render-to-draw",
+        "type": "appNodeEdge",
+        "source": "render-event",
+        "target": "draw",
+        "sourceHandle": "next",
+        "targetHandle": "prev"
+      },
+      {
+        "id": "chrome-to-draw",
+        "type": "codeNodeEdge",
+        "source": "chrome",
+        "target": "draw",
+        "sourceHandle": "fieldOutput",
+        "targetHandle": "fieldInput/image"
+      }
+    ]
+  }
+]
